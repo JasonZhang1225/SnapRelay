@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,7 +25,7 @@ const (
 
 var errInvalidWSFrame = errors.New("invalid SRW1 WebSocket frame")
 
-func encodeWSFrame(req, kind string, payload []byte) ([]byte, error) {
+func encodeWSHeader(req, kind string) ([]byte, error) {
 	if !validReqID(req) {
 		return nil, errInvalidWSFrame
 	}
@@ -37,14 +38,69 @@ func encodeWSFrame(req, kind string, payload []byte) ([]byte, error) {
 	default:
 		return nil, errInvalidWSFrame
 	}
-	out := make([]byte, wsHeaderLen+len(req)+len(payload))
+	out := make([]byte, wsHeaderLen+len(req))
 	copy(out[0:4], wsFrameMagic[:])
 	out[4] = wsTypeFrame
 	out[5] = kindByte
 	binary.BigEndian.PutUint16(out[6:8], uint16(len(req)))
 	copy(out[wsHeaderLen:], req)
-	copy(out[wsHeaderLen+len(req):], payload)
 	return out, nil
+}
+
+// Streams SRW1 header and payload via coder/websocket Writer to avoid allocating a full payload copy.
+func writeWSFrameStream(ctx context.Context, conn *websocket.Conn, req, kind string, payload []byte) error {
+	hdr, err := encodeWSHeader(req, kind)
+	if err != nil {
+		return err
+	}
+	mw, err := conn.Writer(ctx, websocket.MessageBinary)
+	if err != nil {
+		return err
+	}
+	if _, err := mw.Write(hdr); err != nil {
+		return err
+	}
+	if len(payload) > 0 {
+		if _, err := mw.Write(payload); err != nil {
+			return err
+		}
+	}
+	return mw.Close()
+}
+
+// Guards against GHSA-33vc-2298-wqj8 delimiter-flood allocations in github.com/coder/websocket < v1.8.16
+// while keeping go 1.25 compatibility.
+func validateWSHandshakeHeaders(r *http.Request) error {
+	checks := []struct {
+		name      string
+		maxValues int
+		maxBytes  int
+		maxDelims int
+	}{
+		{"Connection", 4, 256, 8},
+		{"Upgrade", 2, 64, 4},
+		{"Sec-WebSocket-Protocol", 4, 256, 8},
+		{"Sec-WebSocket-Extensions", 4, 256, 8},
+	}
+	for _, chk := range checks {
+		vals := r.Header.Values(chk.name)
+		if len(vals) > chk.maxValues {
+			return errInvalidWSFrame
+		}
+		totalBytes := 0
+		totalDelims := 0
+		for _, v := range vals {
+			totalBytes += len(v)
+			if totalBytes > chk.maxBytes {
+				return errInvalidWSFrame
+			}
+			totalDelims += strings.Count(v, ",") + strings.Count(v, ";")
+			if totalDelims > chk.maxDelims {
+				return errInvalidWSFrame
+			}
+		}
+	}
+	return nil
 }
 
 func encodeWSAck(req string, payload []byte) ([]byte, error) {
@@ -106,13 +162,31 @@ func decodeWSMessage(raw []byte, maxPayload int64) (msgType byte, kind string, r
 }
 
 type wsClient struct {
-	id        uint64
-	room      string
-	ip        string
-	conn      *websocket.Conn
-	notify    chan struct{}
-	cancel    context.CancelFunc
-	closeOnce sync.Once
+	id          uint64
+	room        string
+	ip          string
+	conn        *websocket.Conn
+	notify      chan struct{}
+	cancel      context.CancelFunc
+	closeOnce   sync.Once
+	ackTokens   float64
+	ackLastSeen time.Time
+}
+
+func (c *wsClient) allowAck(now time.Time, ratePerSec, burst float64) bool {
+	elapsed := now.Sub(c.ackLastSeen).Seconds()
+	if elapsed > 0 {
+		c.ackTokens += elapsed * ratePerSec
+		if c.ackTokens > burst {
+			c.ackTokens = burst
+		}
+		c.ackLastSeen = now
+	}
+	if c.ackTokens < 1.0 {
+		return false
+	}
+	c.ackTokens -= 1.0
+	return true
 }
 
 func (c *wsClient) signal() {
@@ -140,6 +214,9 @@ func (s *relayServer) reserveWSSlot(ip, room string) (int, string) {
 	now := s.cfg.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.shuttingDown {
+		return http.StatusServiceUnavailable, "Server shutting down"
+	}
 	s.gcLocked(now)
 	if s.activeWSConns >= s.cfg.maxWSConns {
 		return http.StatusServiceUnavailable, "Too many WebSocket connections"
@@ -172,7 +249,15 @@ func (s *relayServer) popForWSLocked(rm *roomState, client *wsClient, now time.T
 	if rm.ws != client {
 		return nil
 	}
-	if len(rm.inFlight) >= s.cfg.maxRoomInFlight {
+	// Count only frames dispatched on this active WS connection so stale disconnected
+	// frames awaiting HTTP /v1/ack fallback never block a newly reconnected writer.
+	clientInFlight := 0
+	for _, inf := range rm.inFlight {
+		if inf.wsClient == client {
+			clientInFlight++
+		}
+	}
+	if clientInFlight >= s.cfg.maxRoomInFlight {
 		return nil
 	}
 	for {
@@ -182,10 +267,12 @@ func (s *relayServer) popForWSLocked(rm *roomState, client *wsClient, now time.T
 		}
 		select {
 		case <-f.cancelCh:
-			s.releaseFrameBytesLocked(f)
+			s.releaseFrameSlotLocked(f)
 			continue
 		default:
 		}
+		f.wsClient = client
+		f.writers++
 		rm.inFlight[f.req] = f
 		return f
 	}
@@ -193,11 +280,10 @@ func (s *relayServer) popForWSLocked(rm *roomState, client *wsClient, now time.T
 
 func (s *relayServer) closeAllWS(ctx context.Context) {
 	s.mu.Lock()
-	var active []*wsClient
-	for _, rm := range s.rooms {
-		if rm.ws != nil {
-			active = append(active, rm.ws)
-		}
+	s.shuttingDown = true
+	active := make([]*wsClient, 0, len(s.activeWS))
+	for c := range s.activeWS {
+		active = append(active, c)
 	}
 	s.mu.Unlock()
 
@@ -215,11 +301,23 @@ func (s *relayServer) closeAllWS(ctx context.Context) {
 		for _, c := range active {
 			c.closeNow()
 		}
+		<-done
 	}
 }
 
 func (s *relayServer) handleWS(w http.ResponseWriter, r *http.Request) {
-	// 1. Source IP rate-limit check (ignores spoofable X-Forwarded-For / X-Real-IP).
+	// 1. Authenticate strictly BEFORE consuming authenticated rate buckets, room inspection, or WS upgrade.
+	if !s.authorize(r) {
+		if !s.acquireUnauthClient(r) {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "Too many requests", http.StatusTooManyRequests)
+			return
+		}
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	// 2. Source IP rate-limit check (uses trusted proxy X-Forwarded-For only when explicitly configured).
 	ip, ok := s.acquireClient(r)
 	if !ok {
 		w.Header().Set("Retry-After", "1")
@@ -233,14 +331,14 @@ func (s *relayServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// 2. Authenticate strictly BEFORE room inspection or WebSocket upgrade.
-	if !s.authorize(r) {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
 	room := r.URL.Query().Get("room")
 	if !validHexRoom(room) {
 		http.Error(w, "Invalid room", http.StatusBadRequest)
+		return
+	}
+
+	if err := validateWSHandshakeHeaders(r); err != nil {
+		http.Error(w, "Invalid WebSocket handshake headers", http.StatusBadRequest)
 		return
 	}
 
@@ -278,6 +376,12 @@ func (s *relayServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	connCtx, cancel := context.WithCancel(context.Background())
 
 	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		cancel()
+		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+		return
+	}
 	now := s.cfg.now()
 	rm, err := s.getRoomLocked(room, now, true)
 	if err != nil {
@@ -288,12 +392,14 @@ func (s *relayServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	s.nextWSID++
 	client := &wsClient{
-		id:     s.nextWSID,
-		room:   room,
-		ip:     ip,
-		conn:   conn,
-		notify: make(chan struct{}, 1),
-		cancel: cancel,
+		id:          s.nextWSID,
+		room:        room,
+		ip:          ip,
+		conn:        conn,
+		notify:      make(chan struct{}, 1),
+		cancel:      cancel,
+		ackTokens:   s.cfg.wsAckBurst,
+		ackLastSeen: now,
 	}
 	oldWS := rm.ws
 	oldWaiter := rm.waiter
@@ -301,6 +407,7 @@ func (s *relayServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	rm.waiter = nil
 	rm.lastActivity = now
 	hasPending := len(rm.probes) > 0 || rm.imageSlot != nil
+	s.activeWS[client] = struct{}{}
 	s.wsWG.Add(1)
 	s.mu.Unlock()
 
@@ -331,15 +438,15 @@ func (s *relayServer) handleWS(w http.ResponseWriter, r *http.Request) {
 				if f == nil {
 					break
 				}
-				wire, encErr := encodeWSFrame(f.req, f.kind, f.data)
-				if encErr != nil {
-					s.failInFlightFrame(rm, f, http.StatusInternalServerError, "Frame encode error")
-					continue
-				}
 				wctx, wcancel := context.WithTimeout(connCtx, s.cfg.wsWriteTimeout)
-				werr := conn.Write(wctx, websocket.MessageBinary, wire)
+				werr := writeWSFrameStream(wctx, conn, f.req, f.kind, f.data)
 				wcancel()
+				s.finishFrameWrite(f)
 				if werr != nil {
+					if errors.Is(werr, errInvalidWSFrame) {
+						s.failInFlightFrame(rm, f, http.StatusInternalServerError, "Frame encode error")
+						continue
+					}
 					s.failInFlightFrame(rm, f, http.StatusServiceUnavailable, "Receiver disconnected")
 					client.closeNow()
 					return
@@ -384,6 +491,10 @@ func (s *relayServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		if rerr != nil {
 			break
 		}
+		if !client.allowAck(s.cfg.now(), s.cfg.wsAckRatePerSec, s.cfg.wsAckBurst) {
+			client.close(websocket.StatusPolicyViolation, "rate limit exceeded")
+			break
+		}
 		if msgType != websocket.MessageBinary {
 			client.close(websocket.StatusUnsupportedData, "binary SRW1 frames required")
 			break
@@ -404,12 +515,25 @@ func (s *relayServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	cancel()
 	loops.Wait()
 
+	var staleWaiter *pullWaiter
 	s.mu.Lock()
+	delete(s.activeWS, client)
 	if rm.ws == client {
 		rm.ws = nil
+		if rm.waiter != nil {
+			staleWaiter = rm.waiter
+			rm.waiter = nil
+		}
 		rm.lastActivity = s.cfg.now()
 	}
 	s.mu.Unlock()
+	if staleWaiter != nil {
+		select {
+		case staleWaiter.ch <- nil:
+		default:
+		}
+		close(staleWaiter.ch)
+	}
 
 	client.closeNow()
 	s.releaseWSSlot(ip)
@@ -421,7 +545,7 @@ func (s *relayServer) failInFlightFrame(rm *roomState, f *pendingFrame, status i
 	s.mu.Lock()
 	if cur, ok := rm.inFlight[f.req]; ok && cur == f {
 		delete(rm.inFlight, f.req)
-		s.releaseFrameBytesLocked(f)
+		s.releaseFrameSlotLocked(f)
 		rm.lastActivity = s.cfg.now()
 	}
 	s.mu.Unlock()

@@ -47,8 +47,8 @@ android {
         testInstrumentationRunner = 'androidx.test.runner.AndroidJUnitRunner'
         minSdk = 30
         targetSdk = 36
-        versionCode = (project.findProperty('snaprelayVersionCode') ?: '7').toString().toInteger()
-        versionName = (project.findProperty('snaprelayVersionName') ?: '0.7.0').toString()
+        versionCode = (project.findProperty('snaprelayVersionCode') ?: '8').toString().toInteger()
+        versionName = (project.findProperty('snaprelayVersionName') ?: '0.7.1').toString()
     }
     signingConfigs {
         if (signingProps != null) {

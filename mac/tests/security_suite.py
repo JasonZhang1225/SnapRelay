@@ -101,28 +101,38 @@ func testUnitComponents(tmpDir: URL) throws {
   p.setAlias("")
   assertTrue(p.name.hasPrefix("SnapRelay-"), "empty alias reverts to anonymous")
 
-  // 4. Pairing one-time code & failure rate limiting
+  // 4. Pairing one-time code, SR-03 no-code non-lockout & per-source rate limiting
   p.resetRateLimitForTesting()
+  let base = Date(timeIntervalSince1970: 1_700_000_000)
+  // SR-03: no active pairing code must never accumulate failures or lock pairing.
+  for _ in 0..<10 {
+    assertEq(p.redeem("Bearer wrong", source: "192.0.2.50", now: base), .unauthorized, "no active code stays unauthorized")
+  }
   let firstCode = p.issue()
   let secondCode = p.issue()
   assertTrue(firstCode.count == 64 && secondCode.count == 64, "pairing code 64-hex random")
   assertEq(p.redeem("Bearer " + firstCode), .unauthorized, "old code revoked")
   p.resetRateLimitForTesting()
-  let base = Date(timeIntervalSince1970: 1_700_000_000)
   for _ in 0..<4 {
-    assertEq(p.redeem("Bearer wrong", now: base), .unauthorized, "wrong attempt unauthorized")
+    assertEq(p.redeem("Bearer wrong", source: "192.0.2.50", now: base), .unauthorized, "wrong attempt unauthorized")
   }
-  assertEq(p.redeem("Bearer wrong", now: base), .rateLimited, "5th failure triggers lockout")
-  assertEq(p.redeem("Bearer " + secondCode, now: base.addingTimeInterval(10)), .rateLimited, "locked out rejects valid code")
-  assertEq(p.code, nil, "code revoked on lockout")
-  p.resetRateLimitForTesting()
-  let thirdCode = p.issue()
-  if case .ok = p.redeem("Bearer " + thirdCode, now: base.addingTimeInterval(120)) {
+  assertEq(p.redeem("Bearer wrong", source: "192.0.2.50", now: base), .rateLimited, "5th failure locks offending source")
+  assertEq(p.redeem("Bearer " + secondCode, source: "192.0.2.50", now: base.addingTimeInterval(10)), .rateLimited, "locked source rejects valid code")
+  // Other LAN source must NOT be locked out and active code remains usable (SR-03).
+  assertTrue(p.code != nil, "single source lockout must not revoke active code")
+  if case .ok = p.redeem("Bearer " + secondCode, source: "192.0.2.51", now: base.addingTimeInterval(10)) {
     // ok
   } else {
-    assertTrue(false, "valid code after reset should succeed")
+    assertTrue(false, "legitimate source should still redeem active code")
   }
-  assertEq(p.redeem("Bearer " + thirdCode, now: base.addingTimeInterval(121)), .unauthorized, "replayed one-time code rejected")
+  // Issuing a new code resets lockout even for the previously locked source.
+  let thirdCode = p.issue()
+  if case .ok = p.redeem("Bearer " + thirdCode, source: "192.0.2.50", now: base.addingTimeInterval(12)) {
+    // ok
+  } else {
+    assertTrue(false, "issue() should clear prior lockout")
+  }
+  assertEq(p.redeem("Bearer " + thirdCode, source: "192.0.2.50", now: base.addingTimeInterval(13)), .unauthorized, "replayed one-time code rejected")
 
   // 5. DeliveryCoordinator: decode failure, clipboard failure, out-of-order, restart replay, coalescing, skew, bounds
   let stateFile = tmpDir.appendingPathComponent("delivery_state.json")
@@ -244,6 +254,14 @@ func testUnitComponents(tmpDir: URL) throws {
   var tampered = sealed
   tampered[tampered.count - 1] ^= 0xff
   assertTrue((try? SecureEnvelope.open(tampered, token: tok)) == nil, "SR1 tamper")
+
+  // 7b. SR-04: PinnedHTTPClient.parseChunked rejects integer-overflow chunk sizes safely.
+  let overflowPayload = Data("1\r\na\r\n7fffffffffffffff\r\n".utf8)
+  assertTrue(PinnedHTTPClient.parseChunked(overflowPayload, maxBody: 1024) == nil, "SR-04 overflow chunk must return nil")
+  let hugeHexPayload = Data("ffffffffffffffffffffffff\r\n".utf8)
+  assertTrue(PinnedHTTPClient.parseChunked(hugeHexPayload, maxBody: 1024) == nil, "SR-04 huge hex chunk must return nil")
+  let okChunked = Data("5\r\nhello\r\n0\r\n\r\n".utf8)
+  assertEq(PinnedHTTPClient.parseChunked(okChunked, maxBody: 1024), Data("hello".utf8), "valid chunked parses")
 
   // 8. Redirect refusal test via RelaySessionDelegate (pinned & unpinned)
   let dPinned = RelaySessionDelegate(host: "127.0.0.1", pin: String(repeating: "a", count: 64))
@@ -486,30 +504,35 @@ def main() -> int:
             assert tok.encode() not in out and code.encode() not in out, "Secret leaked into logs!"
             print("MAC_LOG_REDACTION_PASS")
 
-        # Test RelaySessionDelegate redirect refusal against a real loopback 302 server.
+        # Test RelaySessionDelegate redirect refusal (and SR-05 boundedData streaming limit) against loopback server.
         redir_code = r'''
 import Foundation
 @main
 struct RedirTestMain {
-  static func main() {
+  static func main() async {
     let cfg = URLSessionConfiguration.ephemeral
     let del = RelaySessionDelegate(host: "127.0.0.1", pin: "")
     let sess = URLSession(configuration: cfg, delegate: del, delegateQueue: nil)
-    let sem = DispatchSemaphore(value: 0)
-    let url = URL(string: CommandLine.arguments[1])!
-    let task = sess.dataTask(with: url) { _, resp, err in
-      guard err == nil, let http = resp as? HTTPURLResponse else {
-        fputs("unexpected err: \(String(describing: err))\n", stderr)
-        exit(1)
-      }
-      guard http.statusCode == 302 else {
-        fputs("expected unfollowed 302, got \(http.statusCode)\n", stderr)
-        exit(1)
-      }
-      sem.signal()
+    let startURL = URL(string: CommandLine.arguments[1])!
+    let bigURL = URL(string: CommandLine.arguments[2])!
+    let resp = try! await del.boundedData(session: sess, request: URLRequest(url: startURL), maxBody: 1024)
+    guard resp.statusCode == 302 else {
+      fputs("expected unfollowed 302, got \(resp.statusCode)\n", stderr)
+      exit(1)
     }
-    task.resume()
-    guard sem.wait(timeout: .now() + 5) == .success else { exit(1) }
+    var gotTooLarge = false
+    do {
+      _ = try await del.boundedData(session: sess, request: URLRequest(url: bigURL), maxBody: 1024)
+    } catch PinnedHTTPError.responseTooLarge {
+      gotTooLarge = true
+    } catch {
+      fputs("expected responseTooLarge, got \(error)\n", stderr)
+      exit(1)
+    }
+    guard gotTooLarge else {
+      fputs("boundedData failed to reject oversized stream\n", stderr)
+      exit(1)
+    }
     print("LIVE_REDIRECT_REFUSED_PASS")
   }
 }
@@ -526,6 +549,17 @@ struct RedirTestMain {
                     self.send_response(200)
                     self.end_headers()
                     self.wfile.write(b"should-not-hit")
+                elif self.path == "/big":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.end_headers()
+                    # Stream without Content-Length exceeding maxBody=1024.
+                    for _ in range(16):
+                        try:
+                            self.wfile.write(b"A" * 512)
+                            self.wfile.flush()
+                        except BrokenPipeError:
+                            break
                 else:
                     self.send_response(302)
                     self.send_header("Location", f"http://127.0.0.1:{httpd.server_port}/target")
@@ -547,9 +581,12 @@ struct RedirTestMain {
                 check=True,
                 env=env,
             )
-            r_out = subprocess.check_output([str(r_bin), f"http://127.0.0.1:{httpd.server_port}/start"], env=env, text=True)
+            r_out = subprocess.check_output(
+                [str(r_bin), f"http://127.0.0.1:{httpd.server_port}/start", f"http://127.0.0.1:{httpd.server_port}/big"],
+                env=env, text=True,
+            )
             assert "LIVE_REDIRECT_REFUSED_PASS" in r_out and not hit_target
-            print("LIVE_REDIRECT_REFUSED_PASS")
+            print("LIVE_REDIRECT_AND_BOUNDED_READ_PASS")
         finally:
             httpd.shutdown()
     return 0

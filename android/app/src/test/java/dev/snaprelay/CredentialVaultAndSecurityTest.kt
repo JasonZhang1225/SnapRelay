@@ -14,7 +14,8 @@ import javax.crypto.spec.GCMParameterSpec
 
 private class InMemoryVaultStore(
     initial: MutableMap<String, String> = mutableMapOf(),
-    var failWrites: Boolean = false
+    var failWrites: Boolean = false,
+    var failRemoves: Boolean = false
 ) : VaultStore {
     val map = initial
     val bools = mutableMapOf<String, Boolean>()
@@ -25,6 +26,7 @@ private class InMemoryVaultStore(
         return true
     }
     override fun removeCommit(keys: Collection<String>): Boolean {
+        if (failRemoves) return false
         keys.forEach { map.remove(it) }
         return true
     }
@@ -94,6 +96,23 @@ class CredentialVaultAndSecurityTest {
         val r2 = verifyFailVault.loadOrMigrate("payload-2")
         assertTrue(r2 is VaultLoadResult.MigrationFailed)
         assertEquals("fixture-token", legacy.map["token"])
+    }
+
+    @Test
+    fun reportsCleanupFailureWhenLegacyRemovalFails() {
+        val legacy = InMemoryVaultStore(
+            mutableMapOf("token" to "fixture-token", "devices" to "raw"),
+            failRemoves = true
+        )
+        val vaultStore = InMemoryVaultStore()
+        val vault = CredentialVault(vaultStore, legacy, TestAesGcmCipher())
+        val migrated = vault.loadOrMigrate("payload-cleanup-fail")
+        assertEquals(VaultLoadResult.Ok("payload-cleanup-fail", cleanupFailed = true), migrated)
+        assertEquals("fixture-token", legacy.map["token"])
+
+        val reload = vault.loadOrMigrate("payload-cleanup-fail")
+        assertEquals(VaultLoadResult.Ok("payload-cleanup-fail", cleanupFailed = true), reload)
+        assertFalse(vault.clearLegacyPlaintext())
     }
 
     @Test

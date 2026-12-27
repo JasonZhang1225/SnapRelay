@@ -133,9 +133,13 @@ final class Pairing: ObservableObject {
   @Published private(set) var code: String?
   var onAliasChanged: (() -> Void)?
   private var deadline = ContinuousClock.now
-  private var failedAttempts = [Date]()
-  private var lockedUntil: Date?
-  private let maxFailures = 5
+  private var failedAttemptsBySource = [String: [Date]]()
+  private var lockedUntilBySource = [String: Date]()
+  private var globalFailedAttempts = [Date]()
+  private var globalLockedUntil: Date?
+  private let maxFailuresPerSource = 5
+  private let maxGlobalFailures = 20
+  private let maxTrackedSources = 256
   private let failureWindow: TimeInterval = 60
   private let lockoutDuration: TimeInterval = 60
 
@@ -168,11 +172,25 @@ final class Pairing: ObservableObject {
   }
 
   func resetRateLimitForTesting() {
-    failedAttempts.removeAll()
-    lockedUntil = nil
+    failedAttemptsBySource.removeAll()
+    lockedUntilBySource.removeAll()
+    globalFailedAttempts.removeAll()
+    globalLockedUntil = nil
+  }
+
+  private func pruneRateLimits(now: Date) {
+    lockedUntilBySource = lockedUntilBySource.filter { now < $0.value }
+    failedAttemptsBySource = failedAttemptsBySource.compactMapValues { attempts in
+      let kept = attempts.filter { now.timeIntervalSince($0) <= failureWindow }
+      return kept.isEmpty ? nil : kept
+    }
+    globalFailedAttempts.removeAll { now.timeIntervalSince($0) > failureWindow }
+    if let gl = globalLockedUntil, now >= gl { globalLockedUntil = nil }
   }
 
   func issue() -> String {
+    // Issuing a fresh pairing code intentionally clears prior lockout state so the user is never stranded.
+    resetRateLimitForTesting()
     var bytes = [UInt8](repeating: 0, count: 32)
     if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
       let fallback = UUID().uuidString.lowercased()
@@ -189,31 +207,54 @@ final class Pairing: ObservableObject {
     return value
   }
   func revoke() { code = nil }
-  func redeem(_ authorization: String?, now: Date = Date()) -> RedeemResult {
-    if let lockedUntil, now < lockedUntil {
+  func redeem(_ authorization: String?, source: String = "local", now: Date = Date()) -> RedeemResult {
+    // Never count failures or lock pairing when no valid pairing code is active.
+    guard let code, ContinuousClock.now < deadline else {
+      return .unauthorized
+    }
+    pruneRateLimits(now: now)
+    if let gl = globalLockedUntil, now < gl {
       return .rateLimited
     }
-    failedAttempts.removeAll { now.timeIntervalSince($0) > failureWindow }
-    guard let code, ContinuousClock.now < deadline,
-      let authorization,
-      timingSafeEqual(authorization, "Bearer " + code)
-    else {
-      failedAttempts.append(now)
-      if failedAttempts.count >= maxFailures {
-        lockedUntil = now.addingTimeInterval(lockoutDuration)
-        failedAttempts.removeAll()
+    if let srcLock = lockedUntilBySource[source], now < srcLock {
+      return .rateLimited
+    }
+    guard let authorization, timingSafeEqual(authorization, "Bearer " + code) else {
+      if failedAttemptsBySource[source] == nil && failedAttemptsBySource.count >= maxTrackedSources {
+        if let oldest = failedAttemptsBySource.min(by: { ($0.value.last ?? .distantPast) < ($1.value.last ?? .distantPast) }) {
+          failedAttemptsBySource.removeValue(forKey: oldest.key)
+        }
+      }
+      var attempts = failedAttemptsBySource[source] ?? []
+      attempts.append(now)
+      globalFailedAttempts.append(now)
+      if globalFailedAttempts.count >= maxGlobalFailures {
+        globalLockedUntil = now.addingTimeInterval(lockoutDuration)
+        globalFailedAttempts.removeAll()
+        failedAttemptsBySource.removeAll()
         revoke()
-        log("配对失败次数过多，已临时锁定 60 秒并撤销当前配对码")
+        log("配对全局失败次数过多，已临时锁定 60 秒并撤销当前配对码")
         return .rateLimited
       }
+      if attempts.count >= maxFailuresPerSource {
+        if lockedUntilBySource.count >= maxTrackedSources {
+          if let oldestLock = lockedUntilBySource.min(by: { $0.value < $1.value }) {
+            lockedUntilBySource.removeValue(forKey: oldestLock.key)
+          }
+        }
+        lockedUntilBySource[source] = now.addingTimeInterval(lockoutDuration)
+        failedAttemptsBySource.removeValue(forKey: source)
+        log("配对来源失败次数过多，已临时锁定该来源 60 秒")
+        return .rateLimited
+      }
+      failedAttemptsBySource[source] = attempts
       return .unauthorized
     }
     var payload: [String: Any] = ["id": id, "name": name, "token": token]
     if let relays = Self.relaysProvider?(), !relays.isEmpty { payload["relays"] = relays }
     guard let json = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
     else { return .unauthorized }
-    failedAttempts.removeAll()
-    lockedUntil = nil
+    resetRateLimitForTesting()
     revoke()
     return .ok(String(decoding: json, as: UTF8.self))
   }
@@ -235,6 +276,7 @@ var sequence = 0
 final class Request {
   let connection: NWConnection
   let link: String
+  let remoteIP: String
   var start = ProcessInfo.processInfo.systemUptime
   var order = 0
   var buffer = Data()
@@ -255,6 +297,17 @@ final class Request {
   init(_ c: NWConnection, _ link: String = "LAN") {
     connection = c
     self.link = link
+    switch c.endpoint {
+    case .hostPort(let host, _):
+      switch host {
+      case .ipv4(let v4): remoteIP = "\(v4)"
+      case .ipv6(let v6): remoteIP = "\(v6)".split(separator: "%", maxSplits: 1).first.map(String.init) ?? "\(v6)"
+      case .name(let n, _): remoteIP = n
+      @unknown default: remoteIP = "unknown"
+      }
+    default:
+      remoteIP = "unknown"
+    }
     guard clients.count < maxClients else {
       log("\(link) 拒绝连接：达到并发上限 \(maxClients)")
       c.cancel()
@@ -436,7 +489,7 @@ final class Request {
       guard buffer.isEmpty, fields["transfer-encoding"] == nil,
         (fields["content-length"] ?? "0") == "0"
       else { return reply(400, "Unexpected body") }
-      switch Pairing.shared.redeem(fields["authorization"]) {
+      switch Pairing.shared.redeem(fields["authorization"], source: remoteIP) {
       case .ok(let json):
         return reply(200, "Paired", privateJSON: json)
       case .rateLimited:

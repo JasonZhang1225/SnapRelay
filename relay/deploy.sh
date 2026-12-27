@@ -15,6 +15,7 @@ set -euo pipefail
 #   --max-bytes BYTES      Max encrypted image payload size (default: 33554432)
 #   --max-global-bytes B   Max global in-memory buffer budget (default: 100663296)
 #   --max-rooms N          Max concurrent rooms (default: 64)
+#   --trusted-proxies LIST Comma-separated trusted reverse-proxy IPs/CIDRs (e.g. 127.0.0.1,::1)
 #   --binary PATH          Use a prebuilt snaprelay-relay binary instead of compiling
 
 LISTEN="127.0.0.1:18770"
@@ -24,6 +25,7 @@ SAN=""
 MAX_BYTES="33554432"
 MAX_GLOBAL_BYTES="100663296"
 MAX_ROOMS="64"
+TRUSTED_PROXIES=""
 BINARY=""
 
 while [[ $# -gt 0 ]]; do
@@ -35,8 +37,9 @@ while [[ $# -gt 0 ]]; do
     --max-bytes) MAX_BYTES="$2"; shift 2 ;;
     --max-global-bytes) MAX_GLOBAL_BYTES="$2"; shift 2 ;;
     --max-rooms) MAX_ROOMS="$2"; shift 2 ;;
+    --trusted-proxies) TRUSTED_PROXIES="$2"; shift 2 ;;
     --binary) BINARY="$2"; shift 2 ;;
-    -h|--help) sed -n '3,19p' "$0"; exit 0 ;;
+    -h|--help) sed -n '3,20p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
@@ -127,6 +130,10 @@ if [[ $SELF_SIGNED -eq 1 ]]; then
   fi
   PIN="$(openssl x509 -in "$CERT" -outform DER | openssl dgst -sha256 -binary | od -An -tx1 | tr -d ' \n')"
   EXTRA_ARGS="-cert $CERT -key $KEY"
+fi
+
+if [[ -n "$TRUSTED_PROXIES" ]]; then
+  EXTRA_ARGS="${EXTRA_ARGS:+$EXTRA_ARGS }-trusted-proxies $TRUSTED_PROXIES"
 fi
 
 cat > "$ENV_FILE" <<EOF

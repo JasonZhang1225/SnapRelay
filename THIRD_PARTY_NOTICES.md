@@ -33,6 +33,22 @@ SnapRelay 本体采用 **MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC
 |---|---|---|---|
 | Coder WebSocket | `github.com/coder/websocket v1.8.15` | ISC | RFC 6455 服务端 WebSocket 实现，零第三方传递依赖，支持 `context` 取消、Ping/Pong 心跳与 Origin 校验 |
 
+```text
+Copyright (c) 2025 Coder
+
+Permission to use, copy, modify, and distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+```
+
 - 可选反代示例 `relay/Caddyfile.example` 面向 **Caddy**（Apache-2.0），仅作配置参考，不随仓库打包二进制。
 - `relay/Dockerfile` 基础镜像引用 `golang:1.25-alpine`（构建阶段）与 `gcr.io/distroless/static-debian12:nonroot`（运行阶段），遵循各自镜像与上游发行版许可。
 

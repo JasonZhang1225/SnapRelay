@@ -10,6 +10,9 @@
 #   - Proxy read/write:    65s  (covers longest pull/push + ack overhead and WSS heartbeat)
 #
 # Note: Caddy v2 natively proxies HTTP/1.1 WebSocket upgrades on /v1/ws without extra directives.
+# When running behind Caddy on loopback, pass `-trusted-proxies 127.0.0.1,::1` to snaprelay-relay
+# (or `--trusted-proxies 127.0.0.1,::1` to deploy.sh) so per-IP rate limits and maxWSPerIP track
+# real client IPs from X-Forwarded-For instead of collapsing all clients into 127.0.0.1.
 
 relay.example.com {
 	encode zstd gzip

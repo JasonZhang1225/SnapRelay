@@ -147,7 +147,9 @@ enum SecureEnvelope {
 }
 
 func processEncryptedEnvelope(
-  _ envelope: Data, link: String, completion: @escaping (Data) -> Void
+  _ envelope: Data, link: String,
+  onAuthenticated: (() -> Void)? = nil,
+  completion: @escaping (Data) -> Void
 ) {
   let run = {
     let start = ProcessInfo.processInfo.systemUptime
@@ -173,6 +175,7 @@ func processEncryptedEnvelope(
     } catch {
       return reply(401, "Unauthorized", bytes: envelope.count)
     }
+    onAuthenticated?()
     let kind = header["kind"] as? String ?? ""
     if kind == "health" {
       return reply(200, "SnapRelay OK")
@@ -365,16 +368,121 @@ private func isSystemTLSError(_ err: NSError) -> Bool {
     || err.code == NSURLErrorSecureConnectionFailed
 }
 
+private final class BoundedTaskState {
+  let maxBody: Int
+  var buffer = Data()
+  var response: HTTPURLResponse?
+  var overflowed = false
+  var cont: CheckedContinuation<PinnedHTTPResponse, Error>?
+  init(maxBody: Int) { self.maxBody = maxBody }
+}
+
 /// Shared URLSession delegate for BOTH pinned and unpinned relay sessions:
 /// - Always refuses HTTP redirects to prevent SSRF or pin/scheme downgrade.
 /// - When `pin` is provided, requires matching host, valid cert dates, and constant-time SHA-256 leaf match.
 /// - When `pin` is empty, delegates server trust to standard OS TLS validation.
-final class RelaySessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+/// - Enforces strict streaming response-body limits for `boundedData(session:request:maxBody:)`.
+final class RelaySessionDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate, @unchecked Sendable {
   let host: String
   let pin: String
+  private let lock = NSLock()
+  private var activeTasks = [Int: BoundedTaskState]()
+
   init(host: String, pin: String) {
     self.host = host.lowercased()
     self.pin = pin.lowercased()
+  }
+
+  func boundedData(
+    session: URLSession,
+    request: URLRequest,
+    maxBody: Int,
+    uploadBody: Data? = nil
+  ) async throws -> PinnedHTTPResponse {
+    let task: URLSessionDataTask
+    if let uploadBody {
+      task = session.uploadTask(with: request, from: uploadBody)
+    } else {
+      task = session.dataTask(with: request)
+    }
+    let taskID = task.taskIdentifier
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { cont in
+        let st = BoundedTaskState(maxBody: max(0, maxBody))
+        st.cont = cont
+        lock.lock()
+        activeTasks[taskID] = st
+        lock.unlock()
+        task.resume()
+      }
+    } onCancel: {
+      task.cancel()
+    }
+  }
+
+  func urlSession(
+    _ session: URLSession, dataTask: URLSessionDataTask,
+    didReceive response: URLResponse,
+    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+  ) {
+    lock.lock()
+    guard let st = activeTasks[dataTask.taskIdentifier] else {
+      lock.unlock()
+      completionHandler(.allow)
+      return
+    }
+    if response.expectedContentLength > Int64(st.maxBody) {
+      st.overflowed = true
+      lock.unlock()
+      completionHandler(.cancel)
+      return
+    }
+    st.response = response as? HTTPURLResponse
+    lock.unlock()
+    completionHandler(.allow)
+  }
+
+  func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    lock.lock()
+    guard let st = activeTasks[dataTask.taskIdentifier] else {
+      lock.unlock()
+      return
+    }
+    if data.count > st.maxBody - st.buffer.count {
+      st.overflowed = true
+      lock.unlock()
+      dataTask.cancel()
+      return
+    }
+    st.buffer.append(data)
+    lock.unlock()
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    lock.lock()
+    let st = activeTasks.removeValue(forKey: task.taskIdentifier)
+    lock.unlock()
+    guard let st, let cont = st.cont else { return }
+    st.cont = nil
+    if st.overflowed {
+      cont.resume(throwing: PinnedHTTPError.responseTooLarge)
+      return
+    }
+    if let error {
+      cont.resume(throwing: error)
+      return
+    }
+    guard let http = st.response ?? (task.response as? HTTPURLResponse) else {
+      cont.resume(throwing: PinnedHTTPError.malformedResponse)
+      return
+    }
+    var headers = [String: String]()
+    for (k, v) in http.allHeaderFields {
+      if let ks = k as? String, let vs = v as? String {
+        headers[ks.lowercased()] = vs
+      }
+    }
+    cont.resume(returning: PinnedHTTPResponse(statusCode: http.statusCode, headers: headers, body: st.buffer))
   }
 
   func urlSession(
@@ -520,7 +628,7 @@ final class PinnedHTTPClient: @unchecked Sendable {
     self.pin = pin.lowercased()
   }
 
-  private static func parseChunked(_ raw: Data, maxBody: Int) -> Data? {
+  static func parseChunked(_ raw: Data, maxBody: Int) -> Data? {
     var out = Data()
     var idx = raw.startIndex
     let crlf = Data([0x0d, 0x0a])
@@ -529,12 +637,14 @@ final class PinnedHTTPClient: @unchecked Sendable {
       let lineStr = String(decoding: raw[idx..<lineEnd.lowerBound], as: UTF8.self)
       let sizeHex = lineStr.split(separator: ";", maxSplits: 1).first?
         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      guard !sizeHex.isEmpty, let chunkSize = Int(sizeHex, radix: 16), chunkSize >= 0 else {
+      guard !sizeHex.isEmpty, sizeHex.count <= 16,
+        let chunkSize = Int(sizeHex, radix: 16), chunkSize >= 0
+      else {
         return nil
       }
       idx = lineEnd.upperBound
       if chunkSize == 0 { return out }
-      guard out.count + chunkSize <= maxBody else { return nil }
+      guard out.count <= maxBody, chunkSize <= maxBody - out.count else { return nil }
       guard raw.distance(from: idx, to: raw.endIndex) >= chunkSize + 2 else { return nil }
       out.append(raw[idx..<(idx + chunkSize)])
       idx += chunkSize
@@ -610,7 +720,7 @@ final class PinnedHTTPClient: @unchecked Sendable {
       "\(method) \(targetPath) HTTP/1.1",
       "Host: \(hostHeader)",
       "Connection: \(connectionHeader)",
-      "User-Agent: SnapRelay/0.7.0",
+      "User-Agent: SnapRelay/0.7.1",
     ]
     if !auth.isEmpty {
       reqLines.append("X-Relay-Auth: \(auth)")
@@ -857,7 +967,7 @@ private final class SystemWSHandle: RelayWSHandle, @unchecked Sendable {
     let delegate = SystemWSDelegate()
     let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
     var req = URLRequest(url: wsURL, timeoutInterval: connectTimeout)
-    req.setValue("SnapRelay/0.7.0", forHTTPHeaderField: "User-Agent")
+    req.setValue("SnapRelay/0.7.1", forHTTPHeaderField: "User-Agent")
     if !auth.isEmpty {
       req.setValue(auth, forHTTPHeaderField: "X-Relay-Auth")
     }
@@ -972,25 +1082,36 @@ private final class SystemWSHandle: RelayWSHandle, @unchecked Sendable {
   }
 
   func ping(timeoutSeconds: TimeInterval) async throws {
-    let state = SendableBox<(done: Bool, timer: DispatchWorkItem?)>((false, nil))
+    let state = SendableBox<(done: Bool, timer: DispatchWorkItem?, cont: CheckedContinuation<Void, Error>?)>((false, nil, nil))
     try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
         let finishOnce: @Sendable (Result<Void, Error>) -> Void = { result in
-          let res: (Bool, DispatchWorkItem?) = state.withLock { st in
-            if st.done { return (false, nil) }
+          let res: (CheckedContinuation<Void, Error>?, DispatchWorkItem?) = state.withLock { st in
+            if st.done { return (nil, nil) }
             st.done = true
+            let c = st.cont
             let t = st.timer
+            st.cont = nil
             st.timer = nil
-            return (true, t)
+            return (c, t)
           }
-          guard res.0 else { return }
+          guard let c = res.0 else { return }
           res.1?.cancel()
-          cont.resume(with: result)
+          c.resume(with: result)
         }
         let tw = DispatchWorkItem {
           finishOnce(.failure(RelayWSError.pingTimeout))
         }
-        state.withLock { $0.timer = tw }
+        let cancelledEarly: Bool = state.withLock { st in
+          if st.done { return true }
+          st.cont = cont
+          st.timer = tw
+          return false
+        }
+        if cancelledEarly {
+          cont.resume(throwing: CancellationError())
+          return
+        }
         queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: tw)
         task.sendPing { err in
           if let err {
@@ -1001,12 +1122,17 @@ private final class SystemWSHandle: RelayWSHandle, @unchecked Sendable {
         }
       }
     } onCancel: {
-      let tw: DispatchWorkItem? = state.withLock { st in
+      let res: (CheckedContinuation<Void, Error>?, DispatchWorkItem?) = state.withLock { st in
+        if st.done { return (nil, nil) }
+        st.done = true
+        let c = st.cont
         let t = st.timer
+        st.cont = nil
         st.timer = nil
-        return t
+        return (c, t)
       }
-      tw?.cancel()
+      res.1?.cancel()
+      res.0?.resume(throwing: CancellationError())
     }
   }
 
@@ -1104,7 +1230,7 @@ private final class PinnedWSHandle: RelayWSHandle, @unchecked Sendable {
     let wsOptions = NWProtocolWebSocket.Options()
     wsOptions.autoReplyPing = true
     wsOptions.maximumMessageSize = maxBytes + 65536
-    var headers: [(String, String)] = [("User-Agent", "SnapRelay/0.7.0")]
+    var headers: [(String, String)] = [("User-Agent", "SnapRelay/0.7.1")]
     if !auth.isEmpty {
       headers.append(("X-Relay-Auth", auth))
     }
@@ -1301,25 +1427,36 @@ private final class PinnedWSHandle: RelayWSHandle, @unchecked Sendable {
   }
 
   func ping(timeoutSeconds: TimeInterval) async throws {
-    let state = SendableBox<(done: Bool, timer: DispatchWorkItem?)>((false, nil))
+    let state = SendableBox<(done: Bool, timer: DispatchWorkItem?, cont: CheckedContinuation<Void, Error>?)>((false, nil, nil))
     try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
         let finishOnce: @Sendable (Result<Void, Error>) -> Void = { result in
-          let res: (Bool, DispatchWorkItem?) = state.withLock { st in
-            if st.done { return (false, nil) }
+          let res: (CheckedContinuation<Void, Error>?, DispatchWorkItem?) = state.withLock { st in
+            if st.done { return (nil, nil) }
             st.done = true
+            let c = st.cont
             let t = st.timer
+            st.cont = nil
             st.timer = nil
-            return (true, t)
+            return (c, t)
           }
-          guard res.0 else { return }
+          guard let c = res.0 else { return }
           res.1?.cancel()
-          cont.resume(with: result)
+          c.resume(with: result)
         }
         let tw = DispatchWorkItem {
           finishOnce(.failure(RelayWSError.pingTimeout))
         }
-        state.withLock { $0.timer = tw }
+        let cancelledEarly: Bool = state.withLock { st in
+          if st.done { return true }
+          st.cont = cont
+          st.timer = tw
+          return false
+        }
+        if cancelledEarly {
+          cont.resume(throwing: CancellationError())
+          return
+        }
         queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: tw)
 
         let meta = NWProtocolWebSocket.Metadata(opcode: .ping)
@@ -1338,12 +1475,17 @@ private final class PinnedWSHandle: RelayWSHandle, @unchecked Sendable {
         })
       }
     } onCancel: {
-      let tw: DispatchWorkItem? = state.withLock { st in
+      let res: (CheckedContinuation<Void, Error>?, DispatchWorkItem?) = state.withLock { st in
+        if st.done { return (nil, nil) }
+        st.done = true
+        let c = st.cont
         let t = st.timer
+        st.cont = nil
         st.timer = nil
-        return t
+        return (c, t)
       }
-      tw?.cancel()
+      res.1?.cancel()
+      res.0?.resume(throwing: CancellationError())
     }
   }
 
@@ -1443,17 +1585,20 @@ final class RelayWorker: @unchecked Sendable {
   let config: RelayConfig
   let options: RelayWorkerOptions
   private let session: URLSession
+  private let sessionDelegate: RelaySessionDelegate
   private let pinnedClient: PinnedHTTPClient?
   private let onState: @Sendable (String) -> Void
   private let isPaused: @Sendable () -> Bool
   private let sleeper = InterruptibleSleeper()
+  private let maxBusyAcks = 4
   private let runtime = SendableBox<(
     task: Task<Void, Never>?,
     stopped: Bool,
     activeWS: RelayWSHandle?,
     inFlight: Int,
+    busyAckInFlight: Int,
     resetBackoff: Bool
-  )>((nil, false, nil, 0, false))
+  )>((nil, false, nil, 0, 0, false))
 
   init(
     config: RelayConfig,
@@ -1472,8 +1617,9 @@ final class RelayWorker: @unchecked Sendable {
     cfg.timeoutIntervalForResource = 55
     cfg.httpMaximumConnectionsPerHost = 4
     let host = URLComponents(string: config.url)?.host ?? ""
-    // Always attach RelaySessionDelegate so redirects are refused for BOTH pinned and unpinned sessions.
+    // Always attach RelaySessionDelegate so redirects are refused and responses stay bounded.
     let delegate = RelaySessionDelegate(host: host, pin: config.pin)
+    self.sessionDelegate = delegate
     self.session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
     self.pinnedClient = config.pin.isEmpty ? nil : PinnedHTTPClient(baseURL: config.url, pin: config.pin)
   }
@@ -1549,7 +1695,7 @@ final class RelayWorker: @unchecked Sendable {
   }
 
   private func auth(_ req: inout URLRequest) {
-    req.setValue("SnapRelay/0.7.0", forHTTPHeaderField: "User-Agent")
+    req.setValue("SnapRelay/0.7.1", forHTTPHeaderField: "User-Agent")
     if !config.auth.isEmpty {
       req.setValue(config.auth, forHTTPHeaderField: "X-Relay-Auth")
     }
@@ -1589,11 +1735,9 @@ final class RelayWorker: @unchecked Sendable {
     var req = URLRequest(url: url, timeoutInterval: 32)
     req.httpMethod = "GET"
     auth(&req)
-    let (data, resp) = try await session.data(for: req)
-    guard let http = resp as? HTTPURLResponse else {
-      throw PinnedHTTPError.malformedResponse
-    }
-    return (http.statusCode, http.value(forHTTPHeaderField: "X-Relay-Req") ?? "", data)
+    let resp = try await sessionDelegate.boundedData(
+      session: session, request: req, maxBody: maxBytes + 65536)
+    return (resp.statusCode, resp.headers["x-relay-req"] ?? "", resp.body)
   }
 
   private func runWSSession(room: String, onHealthy: @escaping @Sendable () -> Void) async throws -> Bool {
@@ -1656,25 +1800,36 @@ final class RelayWorker: @unchecked Sendable {
       guard let frame = RelayWSFrame.decodeIncoming(raw, maxPayload: maxBytes + 65536) else {
         throw RelayWSError.protocolError("invalid SRW1 frame")
       }
-      onHealthy()
       let accepted: Bool = runtime.withLock { st in
         if st.inFlight >= options.maxInFlightFrames { return false }
         st.inFlight += 1
         return true
       }
       if !accepted {
-        let busyAck = (try? SecureEnvelope.seal(
-          header: ["status": 503, "message": "Receiver busy", "device": Pairing.shared.id],
-          token: token)) ?? Data()
-        Task { [weak self] in
-          await self?.sendAckViaWSOrHTTP(ws: ws, room: room, reqID: frame.reqID, ackData: busyAck)
+        let shouldSendBusy: Bool = runtime.withLock { st in
+          guard st.busyAckInFlight < maxBusyAcks else { return false }
+          st.busyAckInFlight += 1
+          return true
+        }
+        if shouldSendBusy {
+          let busyAck = (try? SecureEnvelope.seal(
+            header: ["status": 503, "message": "Receiver busy", "device": Pairing.shared.id],
+            token: token)) ?? Data()
+          let reqID = frame.reqID
+          Task { [weak self] in
+            defer {
+              self?.runtime.withLock { st in st.busyAckInFlight = max(0, st.busyAckInFlight - 1) }
+            }
+            await self?.sendAckViaWSOrHTTP(ws: ws, room: room, reqID: reqID, ackData: busyAck)
+          }
         }
         continue
       }
 
       let link = "中继 \(config.name)"
       let reqID = frame.reqID
-      processEncryptedEnvelope(frame.payload, link: link) { [weak self] ackData in
+      // Only reset reconnect backoff after AEAD authentication succeeds (SR-23).
+      processEncryptedEnvelope(frame.payload, link: link, onAuthenticated: onHealthy) { [weak self] ackData in
         guard let self else { return }
         self.runtime.withLock { st in st.inFlight = max(0, st.inFlight - 1) }
         guard !self.isStopped else { return }
@@ -1868,7 +2023,8 @@ final class RelayWorker: @unchecked Sendable {
         req.httpMethod = "POST"
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         auth(&req)
-        _ = try await session.upload(for: req, from: ackData)
+        _ = try await sessionDelegate.boundedData(
+          session: session, request: req, maxBody: 65536, uploadBody: ackData)
         return
       } catch {
         if attempt == 1 || isStopped {

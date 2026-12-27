@@ -816,3 +816,264 @@ func TestWSSOverSelfSignedTLSAndLegacyPullCoexistence(t *testing.T) {
 		t.Fatalf("expected clean shutdown used=0 activeWS=0, got used=%d activeWS=%d", used, activeWS)
 	}
 }
+
+func TestWSReadLoopRateLimitsAckSpam(t *testing.T) {
+	srv := newRelayServer(relayConfig{
+		auth:            testSecret,
+		wsAckRatePerSec: 1,
+		wsAckBurst:      5,
+	})
+	ts := httptest.NewServer(srv.handler())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	hdr := http.Header{"X-Relay-Auth": []string{testSecret}}
+	conn, _, err := dialWS(t, ctx, wsURLFromHTTP(ts.URL, "/v1/ws?room="+testRoom), hdr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+
+	ack, err := encodeWSAck("aaaaaaaa-1111-1111-1111-111111111111", []byte("spam"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var closeErr error
+	for i := 0; i < 30; i++ {
+		if werr := conn.Write(ctx, websocket.MessageBinary, ack); werr != nil {
+			closeErr = werr
+			break
+		}
+	}
+	if closeErr == nil {
+		_, _, closeErr = conn.Read(ctx)
+	}
+	if status := websocket.CloseStatus(closeErr); status != websocket.StatusPolicyViolation {
+		t.Fatalf("expected StatusPolicyViolation (1008) on ACK flood, got status=%v err=%v", status, closeErr)
+	}
+}
+
+func TestWSStreamingLargePayloadAndBudgetAccounting(t *testing.T) {
+	// Global budget fits only 1x 2 MiB frame; streaming writer must NOT double-allocate or release early.
+	const payloadSize = 2 * 1024 * 1024
+	srv := newRelayServer(relayConfig{
+		auth:           testSecret,
+		maxBytes:       payloadSize,
+		maxGlobalBytes: payloadSize,
+	})
+	ts := httptest.NewServer(srv.handler())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	hdr := http.Header{"X-Relay-Auth": []string{testSecret}}
+	conn, _, err := dialWS(t, ctx, wsURLFromHTTP(ts.URL, "/v1/ws?room="+testRoom), hdr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.SetReadLimit(payloadSize + 65536)
+	defer conn.CloseNow()
+
+	payload := bytes.Repeat([]byte{0x5A}, payloadSize)
+	reqID := "12121212-3434-5656-7878-909090909090"
+	pushDone := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest("POST", ts.URL+"/v1/push?room="+testRoom+"&req="+reqID+"&wait=5", bytes.NewReader(payload))
+		req.Header.Set("X-Relay-Auth", testSecret)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			pushDone <- -1
+			return
+		}
+		resp.Body.Close()
+		pushDone <- resp.StatusCode
+	}()
+
+	_, raw, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("WS read 2MiB failed: %v", err)
+	}
+	ft, kind, gotReq, gotPayload, err := decodeWSMessage(raw, payloadSize)
+	if err != nil || ft != wsTypeFrame || kind != "image" || gotReq != reqID || !bytes.Equal(gotPayload, payload) {
+		t.Fatalf("2MiB mismatch: ft=%d kind=%s req=%s len=%d err=%v", ft, kind, gotReq, len(gotPayload), err)
+	}
+	ack, _ := encodeWSAck(reqID, []byte("ok-2m"))
+	if err := conn.Write(ctx, websocket.MessageBinary, ack); err != nil {
+		t.Fatal(err)
+	}
+	if code := <-pushDone; code != http.StatusOK {
+		t.Fatalf("expected 200 on 2MiB push, got %d", code)
+	}
+	srv.mu.Lock()
+	used := srv.usedBytes
+	srv.mu.Unlock()
+	if used != 0 {
+		t.Fatalf("expected usedBytes=0 after 2MiB WS push, got %d", used)
+	}
+}
+
+func TestWSPullConflictReconnectInFlightAndHeaderGuard(t *testing.T) {
+	proxies, err := parseTrustedProxies("127.0.0.1,::1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newRelayServer(relayConfig{
+		auth:            testSecret,
+		trustedProxies:  proxies,
+		maxWSPerIP:      1,
+		maxRoomInFlight: 2,
+	})
+	ts := httptest.NewServer(srv.handler())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// SR-27: delimiter-flooded handshake header rejected with 400 before websocket.Accept.
+	floodReq, _ := http.NewRequest("GET", ts.URL+"/v1/ws?room="+testRoom, nil)
+	floodReq.Header.Set("X-Relay-Auth", testSecret)
+	floodReq.Header.Set("Connection", "Upgrade")
+	floodReq.Header.Set("Upgrade", "websocket")
+	floodReq.Header.Set("Sec-WebSocket-Extensions", strings.Repeat(",", 32))
+	floodResp, err := http.DefaultClient.Do(floodReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	floodResp.Body.Close()
+	if floodResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on delimiter-flooded WS header, got %d", floodResp.StatusCode)
+	}
+
+	// SR-19: two distinct real client IPs behind trusted proxy each get maxWSPerIP=1.
+	hdrA := http.Header{"X-Relay-Auth": []string{testSecret}, "X-Forwarded-For": []string{"203.0.113.1"}}
+	hdrB := http.Header{"X-Relay-Auth": []string{testSecret}, "X-Forwarded-For": []string{"203.0.113.2"}}
+	connA, _, err := dialWS(t, ctx, wsURLFromHTTP(ts.URL, "/v1/ws?room="+testRoom), hdrA, nil)
+	if err != nil {
+		t.Fatalf("client A dial failed: %v", err)
+	}
+	defer connA.CloseNow()
+	connB, _, err := dialWS(t, ctx, wsURLFromHTTP(ts.URL, "/v1/ws?room="+testRoomB), hdrB, nil)
+	if err != nil {
+		t.Fatalf("client B behind trusted proxy should not share maxWSPerIP with A: %v", err)
+	}
+	defer connB.CloseNow()
+
+	// SR-20: GET /v1/pull while WS active must return 409 Conflict.
+	pullReq, _ := http.NewRequest("GET", ts.URL+"/v1/pull?room="+testRoom+"&wait=1", nil)
+	pullReq.Header.Set("X-Relay-Auth", testSecret)
+	pullResp, err := http.DefaultClient.Do(pullReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pullResp.Body.Close()
+	if pullResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 for /v1/pull while WS active, got %d", pullResp.StatusCode)
+	}
+
+	// SR-21: fill maxRoomInFlight=2 un-acked probes on connA, drop connA, reconnect connA2,
+	// verify new probe is dispatched immediately AND old frame can still receive HTTP fallback ACK.
+	oldProbeIDs := []string{"11111111-0000-4000-8000-000000000001", "11111111-0000-4000-8000-000000000002"}
+	for _, id := range oldProbeIDs {
+		go func(rid string) {
+			req, _ := http.NewRequest("POST", ts.URL+"/v1/push?room="+testRoom+"&req="+rid+"&wait=5", bytes.NewReader(bytes.Repeat([]byte{1}, 40)))
+			req.Header.Set("X-Relay-Auth", testSecret)
+			req.Header.Set("X-Relay-Kind", "probe")
+			if r, err := http.DefaultClient.Do(req); err == nil {
+				r.Body.Close()
+			}
+		}(id)
+	}
+	for i := 0; i < 2; i++ {
+		if _, _, err := connA.Read(ctx); err != nil {
+			t.Fatalf("connA read probe %d: %v", i, err)
+		}
+	}
+	_ = connA.Close(websocket.StatusGoingAway, "drop")
+
+	// Wait briefly for slot release, then reconnect.
+	var connA2 *websocket.Conn
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		c, _, derr := dialWS(t, ctx, wsURLFromHTTP(ts.URL, "/v1/ws?room="+testRoom), hdrA, nil)
+		if derr == nil {
+			connA2 = c
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if connA2 == nil {
+		t.Fatal("failed to reconnect connA2")
+	}
+	defer connA2.CloseNow()
+
+	newReqID := "22222222-0000-4000-8000-000000000003"
+	newDone := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest("POST", ts.URL+"/v1/push?room="+testRoom+"&req="+newReqID+"&wait=5", bytes.NewReader(bytes.Repeat([]byte{2}, 40)))
+		req.Header.Set("X-Relay-Auth", testSecret)
+		req.Header.Set("X-Relay-Kind", "probe")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			newDone <- -1
+			return
+		}
+		r.Body.Close()
+		newDone <- r.StatusCode
+	}()
+	_, rawNew, err := connA2.Read(ctx)
+	if err != nil {
+		t.Fatalf("reconnected WS blocked by stale inFlight? err=%v", err)
+	}
+	_, _, gotNewID, _, err := decodeWSMessage(rawNew, defaultMaxBytes)
+	if err != nil || gotNewID != newReqID {
+		t.Fatalf("expected %s, got %s err=%v", newReqID, gotNewID, err)
+	}
+	newAck, _ := encodeWSAck(gotNewID, []byte("ok-new"))
+	if err := connA2.Write(ctx, websocket.MessageBinary, newAck); err != nil {
+		t.Fatal(err)
+	}
+	if code := <-newDone; code != http.StatusOK {
+		t.Fatalf("expected 200 on new probe after reconnect, got %d", code)
+	}
+
+	// Verify HTTP fallback ACK still works for an un-acked frame from dropped connA.
+	fallbackReq, _ := http.NewRequest("POST", ts.URL+"/v1/ack?room="+testRoom+"&req="+oldProbeIDs[0], strings.NewReader("late-ok"))
+	fallbackReq.Header.Set("X-Relay-Auth", testSecret)
+	fbResp, err := http.DefaultClient.Do(fallbackReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fbResp.Body.Close()
+	if fbResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 HTTP fallback ack for old frame, got %d", fbResp.StatusCode)
+	}
+}
+
+func TestWSCloseAllRaceSafety(t *testing.T) {
+	srv := newRelayServer(relayConfig{auth: testSecret, maxWSPerIP: 64, ratePerSec: 1000, rateBurst: 1000})
+	ts := httptest.NewServer(srv.handler())
+	defer ts.Close()
+
+	hdr := http.Header{"X-Relay-Auth": []string{testSecret}}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			rm := "a000000000000000000000000000000" + string(rune('0'+idx))
+			c, _, err := dialWS(t, ctx, wsURLFromHTTP(ts.URL, "/v1/ws?room="+rm), hdr, nil)
+			if err == nil {
+				time.Sleep(15 * time.Millisecond)
+				_ = c.CloseNow()
+			}
+		}(i)
+	}
+	time.Sleep(10 * time.Millisecond)
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer closeCancel()
+	srv.closeAllWS(closeCtx)
+	wg.Wait()
+}

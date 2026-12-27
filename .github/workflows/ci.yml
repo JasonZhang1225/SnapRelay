@@ -19,8 +19,19 @@ jobs:
     steps:
       # actions/checkout v4
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
       - name: Check whitespace and conflict markers
-        run: git diff --check
+        run: |
+          if git grep -nI -E '^(<{7} |={7}$|>{7} )'; then
+            echo "ERROR: merge conflict markers found" >&2
+            exit 1
+          fi
+          if git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+            git diff --check HEAD^ HEAD
+          else
+            git diff-tree --no-commit-id --check -r --root HEAD
+          fi
       - name: Verify Gradle wrapper SHA-256
         run: bash scripts/verify-gradle-wrapper.sh
       - name: Run whitelist export, leak scan, and Markdown link check

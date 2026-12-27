@@ -93,7 +93,7 @@ internal class AndroidKeystoreCipher(
 }
 
 sealed class VaultLoadResult {
-    data class Ok(val payload: String) : VaultLoadResult()
+    data class Ok(val payload: String, val cleanupFailed: Boolean = false) : VaultLoadResult()
     data object Empty : VaultLoadResult()
     data class KeyInvalidated(val reason: String) : VaultLoadResult()
     data class MigrationFailed(val fallbackPlaintext: String?, val reason: String) : VaultLoadResult()
@@ -115,10 +115,12 @@ internal class CredentialVault(
                 val decoded = Base64.getDecoder().decode(existing)
                 val plain = String(cipher.decrypt(decoded), Charsets.UTF_8)
                 // Clean up any leftover plaintext duplicate entries if present.
-                if (legacyPayload != null) {
-                    legacyStore.removeCommit(legacyKeysToScrub)
+                val cleanupFailed = if (legacyPayload != null) {
+                    !legacyStore.removeCommit(legacyKeysToScrub)
+                } else {
+                    false
                 }
-                VaultLoadResult.Ok(plain)
+                VaultLoadResult.Ok(plain, cleanupFailed = cleanupFailed)
             } catch (e: KeyPermanentlyInvalidatedException) {
                 VaultLoadResult.KeyInvalidated("本机安全密钥已失效，请重新扫码配对")
             } catch (e: AEADBadTagException) {
@@ -140,8 +142,8 @@ internal class CredentialVault(
             if (verified != legacyPayload) {
                 return VaultLoadResult.MigrationFailed(legacyPayload, "加密凭证回读不一致，暂保留旧配置")
             }
-            legacyStore.removeCommit(legacyKeysToScrub)
-            VaultLoadResult.Ok(legacyPayload)
+            val cleaned = legacyStore.removeCommit(legacyKeysToScrub)
+            VaultLoadResult.Ok(legacyPayload, cleanupFailed = !cleaned)
         } catch (e: Exception) {
             VaultLoadResult.MigrationFailed(legacyPayload, "凭证加密迁移失败，暂保留旧配置以便恢复")
         }

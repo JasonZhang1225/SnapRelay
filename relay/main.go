@@ -19,6 +19,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strconv"
@@ -78,6 +79,9 @@ type relayConfig struct {
 	wsWriteTimeout       time.Duration
 	ratePerSec           float64
 	rateBurst            float64
+	wsAckRatePerSec      float64
+	wsAckBurst           float64
+	trustedProxies       []netip.Prefix
 	maxClients           int
 	clientIdleTTL        time.Duration
 	macOnlineTTL         time.Duration
@@ -148,6 +152,12 @@ func (c relayConfig) withDefaults() relayConfig {
 	if c.rateBurst <= 0 {
 		c.rateBurst = defaultRateBurst
 	}
+	if c.wsAckRatePerSec <= 0 {
+		c.wsAckRatePerSec = c.ratePerSec
+	}
+	if c.wsAckBurst <= 0 {
+		c.wsAckBurst = c.rateBurst
+	}
 	if c.maxClients <= 0 {
 		c.maxClients = defaultMaxClients
 	}
@@ -191,14 +201,48 @@ func (c relayConfig) withDefaults() relayConfig {
 }
 
 type serverCLIOptions struct {
-	listen                    string
-	auth                      string
-	authFile                  string
-	allowUnauthLoopback       bool
-	certPath                  string
-	keyPath                   string
-	selfSigned                bool
-	san                       string
+	listen              string
+	auth                string
+	authFile            string
+	allowUnauthLoopback bool
+	trustedProxies      string
+	certPath            string
+	keyPath             string
+	selfSigned          bool
+	san                 string
+}
+
+func parseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, item := range strings.Split(raw, ",") {
+		h := strings.TrimSpace(item)
+		if h == "" {
+			continue
+		}
+		if strings.Contains(h, "/") {
+			p, err := netip.ParsePrefix(h)
+			if err != nil {
+				return nil, fmt.Errorf("invalid trusted proxy CIDR %q: %w", h, err)
+			}
+			addr := p.Addr().Unmap()
+			if addr != p.Addr() {
+				bits := p.Bits() - 96
+				if bits < 0 {
+					return nil, fmt.Errorf("invalid IPv4-mapped trusted proxy CIDR %q", h)
+				}
+				p = netip.PrefixFrom(addr, bits)
+			}
+			out = append(out, p.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(h)
+		if err != nil {
+			return nil, fmt.Errorf("invalid trusted proxy IP %q: %w", h, err)
+		}
+		addr = addr.Unmap()
+		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return out, nil
 }
 
 func isConcreteLoopbackListen(listen string) bool {
@@ -248,6 +292,9 @@ func resolveAndValidateOptions(opts serverCLIOptions) (string, error) {
 	if _, _, err := net.SplitHostPort(opts.listen); err != nil {
 		return "", fmt.Errorf("invalid -listen address %q: %w", opts.listen, err)
 	}
+	if _, err := parseTrustedProxies(opts.trustedProxies); err != nil {
+		return "", err
+	}
 	secret := strings.TrimSpace(opts.auth)
 	if strings.TrimSpace(opts.authFile) != "" {
 		if secret != "" {
@@ -275,15 +322,18 @@ func resolveAndValidateOptions(opts serverCLIOptions) (string, error) {
 }
 
 type pendingFrame struct {
-	req      string
-	kind     string // "image" or "probe"
-	data     []byte
-	bytes    int64
-	enqueued time.Time
-	ackCh    chan ackResult
-	cancelCh chan struct{}
-	once     sync.Once
-	released bool
+	req          string
+	kind         string // "image" or "probe"
+	data         []byte
+	bytes        int64
+	enqueued     time.Time
+	ackCh        chan ackResult
+	cancelCh     chan struct{}
+	once         sync.Once
+	wsClient     *wsClient
+	slotReleased bool
+	writers      int
+	released     bool
 }
 
 func (f *pendingFrame) supersede() {
@@ -325,19 +375,26 @@ type relayServer struct {
 	activeImageUploads int
 	activeProbeUploads int
 	clients            map[string]*clientBucket
+	statusClients      map[string]*clientBucket
+	unauthClients      map[string]*clientBucket
+	activeWS           map[*wsClient]struct{}
 	activeWSConns      int
 	wsPerIP            map[string]int
 	nextWSID           uint64
+	shuttingDown       bool
 	wsWG               sync.WaitGroup
 }
 
 func newRelayServer(cfg relayConfig) *relayServer {
 	cfg = cfg.withDefaults()
 	return &relayServer{
-		cfg:     cfg,
-		rooms:   make(map[string]*roomState),
-		clients: make(map[string]*clientBucket),
-		wsPerIP: make(map[string]int),
+		cfg:           cfg,
+		rooms:         make(map[string]*roomState),
+		clients:       make(map[string]*clientBucket),
+		statusClients: make(map[string]*clientBucket),
+		unauthClients: make(map[string]*clientBucket),
+		activeWS:      make(map[*wsClient]struct{}),
+		wsPerIP:       make(map[string]int),
 	}
 }
 
@@ -390,42 +447,94 @@ func parseWait(raw string, def, max int) int {
 	return v
 }
 
-func sourceIP(r *http.Request) string {
-	// Never trust arbitrary X-Forwarded-For or X-Real-IP headers.
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil && host != "" {
-		return host
+func (s *relayServer) isTrustedProxy(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	for _, p := range s.cfg.trustedProxies {
+		if p.Contains(addr) {
+			return true
+		}
 	}
-	if r.RemoteAddr == "" {
-		return "unknown"
-	}
-	return r.RemoteAddr
+	return false
 }
 
-func (s *relayServer) acquireClient(r *http.Request) (string, bool) {
-	ip := sourceIP(r)
-	now := s.cfg.now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.gcClientsLocked(now)
-	b, ok := s.clients[ip]
+func (s *relayServer) sourceIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil || host == "" {
+		if r.RemoteAddr == "" {
+			return "unknown"
+		}
+		host = r.RemoteAddr
+	}
+	if len(s.cfg.trustedProxies) == 0 {
+		// By default, never trust arbitrary X-Forwarded-For or X-Real-IP headers.
+		return host
+	}
+	remoteAddr, err := netip.ParseAddr(host)
+	if err != nil || !s.isTrustedProxy(remoteAddr) {
+		return host
+	}
+	xffValues := r.Header.Values("X-Forwarded-For")
+	if len(xffValues) == 0 {
+		return remoteAddr.Unmap().String()
+	}
+	raw := strings.Join(xffValues, ",")
+	parts := strings.Split(raw, ",")
+	var leftmostValid netip.Addr
+	haveValid := false
+	for i := len(parts) - 1; i >= 0; i-- {
+		token := strings.TrimSpace(parts[i])
+		if token == "" {
+			continue
+		}
+		hop, err := netip.ParseAddr(token)
+		if err != nil {
+			// Stop at malformed entries; fall back to remote peer if rightmost hop is invalid.
+			break
+		}
+		hop = hop.Unmap()
+		leftmostValid = hop
+		haveValid = true
+		if !s.isTrustedProxy(hop) {
+			return hop.String()
+		}
+	}
+	if haveValid {
+		return leftmostValid.String()
+	}
+	return remoteAddr.Unmap().String()
+}
+
+func (s *relayServer) gcBucketTableLocked(table map[string]*clientBucket, now time.Time) {
+	if len(table) < s.cfg.maxClients/2 && len(table) < 64 {
+		return
+	}
+	for ip, b := range table {
+		if b.inFlight == 0 && now.Sub(b.lastSeen) > s.cfg.clientIdleTTL {
+			delete(table, ip)
+		}
+	}
+}
+
+func (s *relayServer) acquireBucketLocked(table map[string]*clientBucket, ip string, now time.Time, trackInFlight bool) bool {
+	s.gcBucketTableLocked(table, now)
+	b, ok := table[ip]
 	if !ok {
-		if len(s.clients) >= s.cfg.maxClients {
+		if len(table) >= s.cfg.maxClients {
 			var oldestKey string
 			var oldestTime time.Time
-			for k, v := range s.clients {
+			for k, v := range table {
 				if v.inFlight == 0 && (oldestKey == "" || v.lastSeen.Before(oldestTime)) {
 					oldestKey = k
 					oldestTime = v.lastSeen
 				}
 			}
 			if oldestKey == "" {
-				return "", false
+				return false
 			}
-			delete(s.clients, oldestKey)
+			delete(table, oldestKey)
 		}
 		b = &clientBucket{tokens: s.cfg.rateBurst, lastSeen: now}
-		s.clients[ip] = b
+		table[ip] = b
 	} else {
 		elapsed := now.Sub(b.lastSeen).Seconds()
 		if elapsed > 0 {
@@ -436,11 +545,40 @@ func (s *relayServer) acquireClient(r *http.Request) (string, bool) {
 		}
 		b.lastSeen = now
 	}
-	if b.tokens < 1.0 || b.inFlight >= s.cfg.maxSourceInFlight {
-		return "", false
+	if b.tokens < 1.0 || (trackInFlight && b.inFlight >= s.cfg.maxSourceInFlight) {
+		return false
 	}
 	b.tokens -= 1.0
-	b.inFlight++
+	if trackInFlight {
+		b.inFlight++
+	}
+	return true
+}
+
+func (s *relayServer) acquireStatusClient(r *http.Request) bool {
+	ip := s.sourceIP(r)
+	now := s.cfg.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.acquireBucketLocked(s.statusClients, ip, now, false)
+}
+
+func (s *relayServer) acquireUnauthClient(r *http.Request) bool {
+	ip := s.sourceIP(r)
+	now := s.cfg.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.acquireBucketLocked(s.unauthClients, ip, now, false)
+}
+
+func (s *relayServer) acquireClient(r *http.Request) (string, bool) {
+	ip := s.sourceIP(r)
+	now := s.cfg.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.acquireBucketLocked(s.clients, ip, now, true) {
+		return "", false
+	}
 	return ip, true
 }
 
@@ -455,17 +593,6 @@ func (s *relayServer) releaseClient(ip string) {
 			b.inFlight--
 		}
 		b.lastSeen = s.cfg.now()
-	}
-}
-
-func (s *relayServer) gcClientsLocked(now time.Time) {
-	if len(s.clients) < s.cfg.maxClients/2 && len(s.clients) < 64 {
-		return
-	}
-	for ip, b := range s.clients {
-		if b.inFlight == 0 && now.Sub(b.lastSeen) > s.cfg.clientIdleTTL {
-			delete(s.clients, ip)
-		}
 	}
 }
 
@@ -486,8 +613,8 @@ func (s *relayServer) authorize(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.auth)) == 1
 }
 
-func (s *relayServer) releaseFrameBytesLocked(f *pendingFrame) {
-	if f == nil || f.released {
+func (s *relayServer) maybeReleaseFrameBytesLocked(f *pendingFrame) {
+	if f == nil || f.released || !f.slotReleased || f.writers > 0 {
 		return
 	}
 	f.released = true
@@ -495,6 +622,26 @@ func (s *relayServer) releaseFrameBytesLocked(f *pendingFrame) {
 	if s.usedBytes < 0 {
 		s.usedBytes = 0
 	}
+}
+
+func (s *relayServer) releaseFrameSlotLocked(f *pendingFrame) {
+	if f == nil || f.slotReleased {
+		return
+	}
+	f.slotReleased = true
+	s.maybeReleaseFrameBytesLocked(f)
+}
+
+func (s *relayServer) finishFrameWrite(f *pendingFrame) {
+	if f == nil {
+		return
+	}
+	s.mu.Lock()
+	if f.writers > 0 {
+		f.writers--
+	}
+	s.maybeReleaseFrameBytesLocked(f)
+	s.mu.Unlock()
 }
 
 func (s *relayServer) reserveBytes(n int64) bool {
@@ -538,7 +685,7 @@ func (s *relayServer) gcLocked(now time.Time) {
 			old := rm.imageSlot
 			rm.imageSlot = nil
 			old.supersede()
-			s.releaseFrameBytesLocked(old)
+			s.releaseFrameSlotLocked(old)
 		}
 		kept := rm.probes[:0]
 		for _, p := range rm.probes {
@@ -546,7 +693,7 @@ func (s *relayServer) gcLocked(now time.Time) {
 				kept = append(kept, p)
 			} else {
 				p.supersede()
-				s.releaseFrameBytesLocked(p)
+				s.releaseFrameSlotLocked(p)
 			}
 		}
 		rm.probes = kept
@@ -587,7 +734,7 @@ func (s *relayServer) popLocked(rm *roomState, now time.Time) *pendingFrame {
 			return f
 		}
 		f.supersede()
-		s.releaseFrameBytesLocked(f)
+		s.releaseFrameSlotLocked(f)
 	}
 	if rm.imageSlot != nil {
 		f := rm.imageSlot
@@ -596,13 +743,33 @@ func (s *relayServer) popLocked(rm *roomState, now time.Time) *pendingFrame {
 			return f
 		}
 		f.supersede()
-		s.releaseFrameBytesLocked(f)
+		s.releaseFrameSlotLocked(f)
 	}
 	return nil
 }
 
-func (s *relayServer) withLimits(next http.HandlerFunc) http.HandlerFunc {
+func (s *relayServer) withStatusLimits(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.acquireStatusClient(r) {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "Too many requests", http.StatusTooManyRequests)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *relayServer) withAuthAndLimits(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.authorize(r) {
+			if !s.acquireUnauthClient(r) {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "Too many requests", http.StatusTooManyRequests)
+				return
+			}
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
 		ip, ok := s.acquireClient(r)
 		if !ok {
 			w.Header().Set("Retry-After", "1")
@@ -616,11 +783,11 @@ func (s *relayServer) withLimits(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *relayServer) handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/status", s.withLimits(s.handleStatus))
+	mux.HandleFunc("GET /v1/status", s.withStatusLimits(s.handleStatus))
 	mux.HandleFunc("GET /v1/ws", s.handleWS)
-	mux.HandleFunc("GET /v1/pull", s.withLimits(s.handlePull))
-	mux.HandleFunc("POST /v1/push", s.withLimits(s.handlePush))
-	mux.HandleFunc("POST /v1/ack", s.withLimits(s.handleAck))
+	mux.HandleFunc("GET /v1/pull", s.withAuthAndLimits(s.handlePull))
+	mux.HandleFunc("POST /v1/push", s.withAuthAndLimits(s.handlePush))
+	mux.HandleFunc("POST /v1/ack", s.withAuthAndLimits(s.handleAck))
 	return mux
 }
 
@@ -667,10 +834,18 @@ func (s *relayServer) handlePull(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Room capacity reached", http.StatusServiceUnavailable)
 		return
 	}
+	if rm.ws != nil {
+		s.mu.Unlock()
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "WebSocket receiver active", http.StatusConflict)
+		return
+	}
 	rm.lastPull = now
 	if f := s.popLocked(rm, now); f != nil {
 		rm.inFlight[f.req] = f
+		f.writers++
 		s.mu.Unlock()
+		defer s.finishFrameWrite(f)
 		writePulledFrame(w, f)
 		return
 	}
@@ -694,20 +869,36 @@ func (s *relayServer) handlePull(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		defer s.finishFrameWrite(f)
 		writePulledFrame(w, f)
 	case <-timer.C:
 		s.mu.Lock()
 		if rm.waiter == waiter {
 			rm.waiter = nil
+			s.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
 		}
 		s.mu.Unlock()
+		// A push or replacement already claimed this waiter; drain the channel so no frame is dropped.
+		if f, ok := <-waiter.ch; ok && f != nil {
+			defer s.finishFrameWrite(f)
+			writePulledFrame(w, f)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	case <-r.Context().Done():
 		s.mu.Lock()
 		if rm.waiter == waiter {
 			rm.waiter = nil
+			s.mu.Unlock()
+			return
 		}
 		s.mu.Unlock()
+		if f, ok := <-waiter.ch; ok && f != nil {
+			s.finishFrameWrite(f)
+			s.failInFlightFrame(rm, f, http.StatusServiceUnavailable, "Receiver disconnected")
+		}
 	}
 }
 
@@ -853,13 +1044,13 @@ func (s *relayServer) handlePush(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	rm, err = s.getRoomLocked(room, now, false)
 	if err != nil || !s.isRoomOnlineLocked(rm, now) {
-		s.releaseFrameBytesLocked(frame)
+		s.releaseFrameSlotLocked(frame)
 		s.mu.Unlock()
 		http.Error(w, "Receiver offline", http.StatusServiceUnavailable)
 		return
 	}
 	if _, dup := rm.inFlight[req]; dup {
-		s.releaseFrameBytesLocked(frame)
+		s.releaseFrameSlotLocked(frame)
 		s.mu.Unlock()
 		http.Error(w, "Duplicate request", http.StatusConflict)
 		return
@@ -870,13 +1061,13 @@ func (s *relayServer) handlePush(w http.ResponseWriter, r *http.Request) {
 			old := rm.imageSlot
 			rm.imageSlot = nil
 			old.supersede()
-			s.releaseFrameBytesLocked(old)
+			s.releaseFrameSlotLocked(old)
 		}
 		for oldReq, oldFrame := range rm.inFlight {
 			if oldFrame.kind == "image" {
 				delete(rm.inFlight, oldReq)
 				oldFrame.supersede()
-				s.releaseFrameBytesLocked(oldFrame)
+				s.releaseFrameSlotLocked(oldFrame)
 			}
 		}
 	}
@@ -886,7 +1077,7 @@ func (s *relayServer) handlePush(w http.ResponseWriter, r *http.Request) {
 				evicted := rm.probes[0]
 				rm.probes = rm.probes[1:]
 				evicted.supersede()
-				s.releaseFrameBytesLocked(evicted)
+				s.releaseFrameSlotLocked(evicted)
 			}
 			rm.probes = append(rm.probes, frame)
 		} else {
@@ -897,10 +1088,12 @@ func (s *relayServer) handlePush(w http.ResponseWriter, r *http.Request) {
 		waiter := rm.waiter
 		rm.waiter = nil
 		rm.inFlight[req] = frame
+		frame.writers++
+		// Send into the buffered cap-1 channel while holding s.mu so timer/cancel drains never race.
 		select {
 		case waiter.ch <- frame:
 		default:
-			// Fallback if waiter was somehow already filled/canceled.
+			frame.writers--
 			delete(rm.inFlight, req)
 			if kind == "probe" {
 				rm.probes = append(rm.probes, frame)
@@ -913,7 +1106,7 @@ func (s *relayServer) handlePush(w http.ResponseWriter, r *http.Request) {
 			evicted := rm.probes[0]
 			rm.probes = rm.probes[1:]
 			evicted.supersede()
-			s.releaseFrameBytesLocked(evicted)
+			s.releaseFrameSlotLocked(evicted)
 		}
 		rm.probes = append(rm.probes, frame)
 	} else {
@@ -938,7 +1131,7 @@ func (s *relayServer) handlePush(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-		s.releaseFrameBytesLocked(frame)
+		s.releaseFrameSlotLocked(frame)
 		rm.lastActivity = s.cfg.now()
 		s.mu.Unlock()
 	}()
@@ -980,7 +1173,7 @@ func (s *relayServer) deliverAck(room, req string, data []byte) (roomFound bool,
 	f, ok := rm.inFlight[req]
 	if ok {
 		delete(rm.inFlight, req)
-		s.releaseFrameBytesLocked(f)
+		s.releaseFrameSlotLocked(f)
 		rm.lastActivity = s.cfg.now()
 		if rm.ws != nil {
 			rm.ws.signal()
@@ -1163,6 +1356,7 @@ func main() {
 	auth := flag.String("auth", os.Getenv("SNAPRELAY_RELAY_AUTH"), "shared X-Relay-Auth secret (min 16 chars; prefer -auth-file)")
 	authFile := flag.String("auth-file", os.Getenv("SNAPRELAY_RELAY_AUTH_FILE"), "path to restricted file (0600/0640) containing auth secret")
 	allowUnauthLoopback := flag.Bool("allow-unauthenticated-loopback", false, "explicit dev exception: allow empty auth ONLY on literal loopback IP")
+	trustedProxies := flag.String("trusted-proxies", os.Getenv("SNAPRELAY_TRUSTED_PROXIES"), "comma-separated trusted reverse-proxy IPs/CIDRs for X-Forwarded-For (empty = ignore)")
 	maxBytes := flag.Int64("max-bytes", defaultMaxBytes, "max encrypted image payload size in bytes")
 	maxGlobalBytes := flag.Int64("max-global-bytes", defaultMaxGlobalBytes, "max global in-memory payload budget in bytes")
 	maxRooms := flag.Int("max-rooms", defaultMaxRooms, "max concurrent rooms")
@@ -1179,6 +1373,7 @@ func main() {
 		auth:                *auth,
 		authFile:            *authFile,
 		allowUnauthLoopback: *allowUnauthLoopback,
+		trustedProxies:      *trustedProxies,
 		certPath:            *certPath,
 		keyPath:             *keyPath,
 		selfSigned:          *selfSigned,
@@ -1187,10 +1382,15 @@ func main() {
 	if err != nil {
 		log.Fatalf("configuration error: %v", err)
 	}
+	proxies, err := parseTrustedProxies(*trustedProxies)
+	if err != nil {
+		log.Fatalf("configuration error: %v", err)
+	}
 
 	srv := newRelayServer(relayConfig{
 		auth:                 secret,
 		allowUnauthenticated: secret == "" && *allowUnauthLoopback,
+		trustedProxies:       proxies,
 		maxBytes:             *maxBytes,
 		maxGlobalBytes:       *maxGlobalBytes,
 		maxRooms:             *maxRooms,

@@ -185,7 +185,11 @@ object Devices {
 
         when (val loaded = vault.loadOrMigrate(legacyPayload)) {
             is VaultLoadResult.Ok -> {
-                credError.value = null
+                credError.value = if (loaded.cleanupFailed) {
+                    "凭证已加密保存，但旧明文配置清理失败，将在下次启动时重试"
+                } else {
+                    null
+                }
                 applyPayload(loaded.payload)
                 prefs.edit().putBoolean("hasPairedDevice", selected.value != null).commit()
             }
@@ -283,8 +287,8 @@ object Devices {
         devices.forEach { d -> json.put(encodeDevice(d)) }
         val payload = JSONObject().put("activeId", current?.id.orEmpty()).put("devices", json).toString()
         if (vault.savePayload(payload, hasPaired = current != null)) {
-            vault.clearLegacyPlaintext()
-            credError.value = null
+            val cleaned = vault.clearLegacyPlaintext()
+            credError.value = if (cleaned) null else "凭证已加密保存，但旧明文配置清理失败，请检查存储空间"
         } else {
             credError.value = "加密存储写入失败，请检查设备存储空间并重试"
             throw IOException("无法安全保存设备凭证")
@@ -344,7 +348,7 @@ object Devices {
         for (old in known) {
             val proposed = old.copy(lan = candidate.lan, lanPort = candidate.lanPort)
             val verified = withContext(Dispatchers.IO) {
-                runCatching { health(proposed, true) == candidate.id }.getOrDefault(false)
+                runCatching { health(proposed, true, sharedPool = false) == candidate.id }.getOrDefault(false)
             }
             if (!verified || old !in saved.value) continue
             if (saved.value.any { it != old && it.id == candidate.id }) return
@@ -525,13 +529,19 @@ object Devices {
         }
     }
 
-    private fun health(d: MacDevice, lan: Boolean): String {
+    private fun health(d: MacDevice, lan: Boolean, sharedPool: Boolean = true): String {
         val address = if (lan) "https://${d.lan}:${d.lanPort}" else "https://${d.ip}:${d.port}"
         val c = URL("$address/health").openConnection() as HttpsURLConnection
         var drained = false
         try {
-            PinnedLan.configureShared(c, d.pin)
-            c.setRequestProperty("Connection", "keep-alive")
+            if (sharedPool) {
+                PinnedLan.configureShared(c, d.pin)
+                c.setRequestProperty("Connection", "keep-alive")
+            } else {
+                // Untrusted discovery candidates never enter or evict the shared TLS pool (SR-26).
+                PinnedLan(if (lan) d.lan else d.ip, d.pin).configure(c)
+                c.setRequestProperty("Connection", "close")
+            }
             c.instanceFollowRedirects = false
             c.useCaches = false
             c.connectTimeout = if (lan) 1200 else 7000
@@ -553,7 +563,7 @@ object Devices {
                 else -> error("接收端返回 HTTP $code")
             }
         } finally {
-            if (!drained) c.disconnect()
+            if (!drained || !sharedPool) c.disconnect()
         }
     }
 
@@ -658,8 +668,12 @@ object Devices {
     }
 
     private fun exchange(d: MacDevice): MacDevice {
-        for (host in listOf(d.lan, d.ip).filter(String::isNotEmpty)) {
-            val c = URL("https://$host:${d.lanPort}/pair").openConnection() as HttpsURLConnection
+        val targets = buildList {
+            if (d.lan.isNotEmpty()) add(d.lan to d.lanPort)
+            if (d.ip.isNotEmpty()) add(d.ip to d.port)
+        }
+        for ((host, port) in targets) {
+            val c = URL("https://$host:$port/pair").openConnection() as HttpsURLConnection
             try {
                 PinnedLan(host, d.pin).configure(c)
                 c.connectTimeout = if (host == d.lan) 2000 else 8000

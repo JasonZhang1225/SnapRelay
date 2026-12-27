@@ -406,6 +406,148 @@ func TestRelayGlobalBudgetAndCancelReleasesResources(t *testing.T) {
 	}
 }
 
+func TestRelayStatusBucketIsolatedAndTrustedProxyXFF(t *testing.T) {
+	// 1. Exhausting /v1/status must NOT starve authenticated /v1/pull or /v1/push.
+	srv := newRelayServer(relayConfig{
+		auth:       testSecret,
+		ratePerSec: 1,
+		rateBurst:  2,
+	})
+	ts := httptest.NewServer(srv.handler())
+	defer ts.Close()
+
+	for i := 0; i < 5; i++ {
+		r, err := http.Get(ts.URL + "/v1/status")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if i < 2 && r.StatusCode != http.StatusOK {
+			t.Fatalf("expected status 200 on req %d, got %d", i, r.StatusCode)
+		}
+		if i >= 2 && r.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("expected status 429 on req %d, got %d", i, r.StatusCode)
+		}
+	}
+	pullReq, _ := http.NewRequest("GET", ts.URL+"/v1/pull?room="+testRoom+"&wait=1", nil)
+	pullReq.Header.Set("X-Relay-Auth", testSecret)
+	pullResp, err := http.DefaultClient.Do(pullReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pullResp.Body.Close()
+	if pullResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("authenticated /v1/pull starved by /v1/status flood: got %d", pullResp.StatusCode)
+	}
+
+	// Wrong-auth floods also must NOT starve authenticated bucket.
+	for i := 0; i < 5; i++ {
+		badReq, _ := http.NewRequest("GET", ts.URL+"/v1/pull?room="+testRoom+"&wait=1", nil)
+		badReq.Header.Set("X-Relay-Auth", "wrong-secret-0123456789")
+		br, err := http.DefaultClient.Do(badReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		br.Body.Close()
+	}
+	pullReq2, _ := http.NewRequest("GET", ts.URL+"/v1/pull?room="+testRoom+"&wait=1", nil)
+	pullReq2.Header.Set("X-Relay-Auth", testSecret)
+	pullResp2, err := http.DefaultClient.Do(pullReq2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pullResp2.Body.Close()
+	if pullResp2.StatusCode != http.StatusNoContent {
+		t.Fatalf("authenticated /v1/pull starved by unauth flood: got %d", pullResp2.StatusCode)
+	}
+
+	// 2. Trusted proxy mode parses X-Forwarded-For from right to left and blocks prepended spoofing.
+	proxies, err := parseTrustedProxies("127.0.0.1,::1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	psrv := newRelayServer(relayConfig{
+		auth:           testSecret,
+		trustedProxies: proxies,
+		ratePerSec:     1,
+		rateBurst:      1,
+	})
+	pts := httptest.NewServer(psrv.handler())
+	defer pts.Close()
+
+	doStatus := func(xff string) int {
+		req, _ := http.NewRequest("GET", pts.URL+"/v1/status", nil)
+		req.Header.Set("X-Forwarded-For", xff)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := doStatus("198.51.100.1, 203.0.113.10"); code != http.StatusOK {
+		t.Fatalf("expected 200 for client 203.0.113.10, got %d", code)
+	}
+	// Spoofing left-most XFF must NOT bypass the bucket for 203.0.113.10.
+	if code := doStatus("198.51.100.99, 203.0.113.10"); code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 despite spoofed left XFF, got %d", code)
+	}
+	// A distinct real client behind the same trusted proxy gets its own bucket.
+	if code := doStatus("203.0.113.11"); code != http.StatusOK {
+		t.Fatalf("expected 200 for distinct client 203.0.113.11, got %d", code)
+	}
+	if _, err := parseTrustedProxies("not-an-ip"); err == nil {
+		t.Fatal("expected error for invalid trusted proxy")
+	}
+}
+
+func TestRelayBudgetWaitsForActiveHTTPWriterOnLatestWins(t *testing.T) {
+	srv := newRelayServer(relayConfig{
+		auth:           testSecret,
+		maxBytes:       1024,
+		maxGlobalBytes: 1024,
+	})
+	now := srv.cfg.now()
+	f := &pendingFrame{
+		req:      "11111111-1111-1111-1111-111111111111",
+		kind:     "image",
+		data:     bytes.Repeat([]byte{0x42}, 512),
+		bytes:    512,
+		enqueued: now,
+		ackCh:    make(chan ackResult, 1),
+		cancelCh: make(chan struct{}),
+	}
+	srv.mu.Lock()
+	srv.usedBytes = 512
+	rm, err := srv.getRoomLocked(testRoom, now, true)
+	if err != nil {
+		srv.mu.Unlock()
+		t.Fatal(err)
+	}
+	rm.inFlight[f.req] = f
+	f.writers = 1 // Simulated active writePulledFrame holding f.data.
+	srv.mu.Unlock()
+
+	// Latest-wins removes f from inFlight and releases its slot, but MUST keep bytes accounted until writer finishes.
+	srv.mu.Lock()
+	delete(rm.inFlight, f.req)
+	f.supersede()
+	srv.releaseFrameSlotLocked(f)
+	usedWhileWriting := srv.usedBytes
+	srv.mu.Unlock()
+	if usedWhileWriting != 512 {
+		t.Fatalf("expected usedBytes to stay 512 while writer is active, got %d", usedWhileWriting)
+	}
+
+	srv.finishFrameWrite(f)
+	srv.mu.Lock()
+	usedAfter := srv.usedBytes
+	srv.mu.Unlock()
+	if usedAfter != 0 {
+		t.Fatalf("expected usedBytes 0 after writer finishes, got %d", usedAfter)
+	}
+}
+
 func TestRelayRateLimitIgnoresSpoofedForwardedFor(t *testing.T) {
 	srv := newRelayServer(relayConfig{
 		auth:       testSecret,
