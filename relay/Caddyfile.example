@@ -1,12 +1,15 @@
-# Caddy reverse proxy example for snaprelay-relay (automatic HTTPS).
+# Caddy reverse proxy example for snaprelay-relay (automatic HTTPS + WSS).
 # Replace relay.example.com with your domain pointing to this VPS.
 #
 # Timeout budget coordination:
-#   - Mac pull max wait:   25s  (client timeout >= 32s)
+#   - Mac WSS heartbeat:   server ping every 25s (pong timeout 10s), client ping every 30s
+#   - Mac pull max wait:   25s  (0.6.0 compatibility / fallback; client timeout >= 32s)
 #   - Android push wait:   50s  (client timeout >= 58s)
 #   - Relay upload read:   40s
 #   - Relay write margin:  10s
-#   - Proxy read/write:    65s  (covers longest pull/push + ack overhead)
+#   - Proxy read/write:    65s  (covers longest pull/push + ack overhead and WSS heartbeat)
+#
+# Note: Caddy v2 natively proxies HTTP/1.1 WebSocket upgrades on /v1/ws without extra directives.
 
 relay.example.com {
 	encode zstd gzip

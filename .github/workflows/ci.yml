@@ -36,9 +36,10 @@ jobs:
         with:
           go-version: '1.25'
           cache: false
-      - name: Test and vet Go relay
+      - name: Verify module checksums, test, and vet Go relay
         working-directory: relay
         run: |
+          go mod verify
           go test -race -count=1 ./...
           go vet ./...
       - name: Build static Linux amd64/arm64 binaries
@@ -84,3 +85,4 @@ jobs:
           python3 mac/tests/security_suite.py
           python3 mac/tests/pairing.py
           python3 mac/tests/relay_e2e.py
+          python3 mac/tests/ws_e2e.py

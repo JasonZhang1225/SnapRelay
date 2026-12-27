@@ -52,8 +52,11 @@ ALLOWLIST_FILES: list[str] = [
     "relay/README.md",
     "relay/deploy.sh",
     "relay/go.mod",
+    "relay/go.sum",
     "relay/main.go",
     "relay/main_test.go",
+    "relay/ws.go",
+    "relay/ws_test.go",
     "relay/snaprelay-relay.service",
     "mac/Application.swift",
     "mac/Bluetooth.swift",
@@ -70,6 +73,7 @@ ALLOWLIST_FILES: list[str] = [
     "mac/tests/pairing.py",
     "mac/tests/relay_e2e.py",
     "mac/tests/security_suite.py",
+    "mac/tests/ws_e2e.py",
     "android/.gitignore",
     "android/gradlew",
     "android/gradlew.bat",
@@ -91,12 +95,14 @@ ALLOWLIST_FILES: list[str] = [
     "android/app/src/main/res/values/ids.xml",
     "results/0.4.0/README.md",
     "results/0.5.0/README.md",
+    "results/0.7.0/README.md",
     "results/early-run.csv",
     "results/mac-app.md",
     "scripts/export-public.py",
     "scripts/build-release.sh",
     "scripts/verify-gradle-wrapper.sh",
     "tests/bench.py",
+    "tests/bench_ws_hybrid.py",
     "tests/desktop.py",
     "tests/probe/SnapProbe.java",
     "tests/probe/build.sh",
@@ -131,7 +137,7 @@ DENY_PATTERNS: list[re.Pattern[str]] = [
 
 TEXT_EXTENSIONS = {
     ".md", ".txt", ".csv", ".log", ".json", ".yaml", ".yml", ".toml", ".xml", ".plist",
-    ".sh", ".bat", ".py", ".go", ".mod", ".swift", ".kt", ".java", ".gradle", ".pro",
+    ".sh", ".bat", ".py", ".go", ".mod", ".sum", ".swift", ".kt", ".java", ".gradle", ".pro",
     ".properties", ".service", ".example", "",
 }
 

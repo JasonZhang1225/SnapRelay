@@ -49,6 +49,13 @@ const (
 	maxProbeQueue            = 4
 	maxPullWaitSec           = 25
 	maxPushWaitSec           = 50
+	defaultMaxWSConns        = 128
+	defaultMaxWSPerIP        = 8
+	defaultMaxWSReadBytes    = 16 * 1024
+	defaultMaxRoomInFlight   = 16
+	defaultWSPingInterval    = 25 * time.Second
+	defaultWSPongTimeout     = 10 * time.Second
+	defaultWSWriteTimeout    = 30 * time.Second
 )
 
 type relayConfig struct {
@@ -62,6 +69,13 @@ type relayConfig struct {
 	maxActiveProbes      int
 	maxRoomImages        int
 	maxSourceInFlight    int
+	maxWSConns           int
+	maxWSPerIP           int
+	maxWSReadBytes       int64
+	maxRoomInFlight      int
+	wsPingInterval       time.Duration
+	wsPongTimeout        time.Duration
+	wsWriteTimeout       time.Duration
 	ratePerSec           float64
 	rateBurst            float64
 	maxClients           int
@@ -106,6 +120,27 @@ func (c relayConfig) withDefaults() relayConfig {
 	}
 	if c.maxSourceInFlight <= 0 {
 		c.maxSourceInFlight = defaultMaxSourceInFlight
+	}
+	if c.maxWSConns <= 0 {
+		c.maxWSConns = defaultMaxWSConns
+	}
+	if c.maxWSPerIP <= 0 {
+		c.maxWSPerIP = defaultMaxWSPerIP
+	}
+	if c.maxWSReadBytes <= 0 {
+		c.maxWSReadBytes = defaultMaxWSReadBytes
+	}
+	if c.maxRoomInFlight <= 0 {
+		c.maxRoomInFlight = defaultMaxRoomInFlight
+	}
+	if c.wsPingInterval <= 0 {
+		c.wsPingInterval = defaultWSPingInterval
+	}
+	if c.wsPongTimeout <= 0 {
+		c.wsPongTimeout = defaultWSPongTimeout
+	}
+	if c.wsWriteTimeout <= 0 {
+		c.wsWriteTimeout = defaultWSWriteTimeout
 	}
 	if c.ratePerSec <= 0 {
 		c.ratePerSec = defaultRatePerSec
@@ -256,7 +291,9 @@ func (f *pendingFrame) supersede() {
 }
 
 type ackResult struct {
-	data []byte
+	data      []byte
+	errStatus int
+	errMsg    string
 }
 
 type pullWaiter struct {
@@ -267,6 +304,7 @@ type roomState struct {
 	lastPull           time.Time
 	lastActivity       time.Time
 	waiter             *pullWaiter
+	ws                 *wsClient
 	imageSlot          *pendingFrame
 	probes             []*pendingFrame
 	inFlight           map[string]*pendingFrame
@@ -287,6 +325,10 @@ type relayServer struct {
 	activeImageUploads int
 	activeProbeUploads int
 	clients            map[string]*clientBucket
+	activeWSConns      int
+	wsPerIP            map[string]int
+	nextWSID           uint64
+	wsWG               sync.WaitGroup
 }
 
 func newRelayServer(cfg relayConfig) *relayServer {
@@ -295,6 +337,7 @@ func newRelayServer(cfg relayConfig) *relayServer {
 		cfg:     cfg,
 		rooms:   make(map[string]*roomState),
 		clients: make(map[string]*clientBucket),
+		wsPerIP: make(map[string]int),
 	}
 }
 
@@ -483,7 +526,7 @@ func (s *relayServer) isRoomOnlineLocked(rm *roomState, now time.Time) bool {
 	if rm == nil {
 		return false
 	}
-	if rm.waiter != nil {
+	if rm.ws != nil || rm.waiter != nil {
 		return true
 	}
 	return !rm.lastPull.IsZero() && now.Sub(rm.lastPull) <= s.cfg.macOnlineTTL
@@ -507,7 +550,7 @@ func (s *relayServer) gcLocked(now time.Time) {
 			}
 		}
 		rm.probes = kept
-		if rm.waiter == nil && rm.imageSlot == nil && len(rm.probes) == 0 &&
+		if rm.ws == nil && rm.waiter == nil && rm.imageSlot == nil && len(rm.probes) == 0 &&
 			len(rm.inFlight) == 0 && rm.activeImageUploads == 0 &&
 			now.Sub(rm.lastActivity) > s.cfg.roomIdleTTL {
 			delete(s.rooms, id)
@@ -574,6 +617,7 @@ func (s *relayServer) withLimits(next http.HandlerFunc) http.HandlerFunc {
 func (s *relayServer) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/status", s.withLimits(s.handleStatus))
+	mux.HandleFunc("GET /v1/ws", s.handleWS)
 	mux.HandleFunc("GET /v1/pull", s.withLimits(s.handlePull))
 	mux.HandleFunc("POST /v1/push", s.withLimits(s.handlePush))
 	mux.HandleFunc("POST /v1/ack", s.withLimits(s.handleAck))
@@ -595,7 +639,7 @@ func (s *relayServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	s.setDeadlines(w, 5*time.Second, 5*time.Second)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write([]byte(`{"ok":true,"v":1}` + "\n"))
+	_, _ = w.Write([]byte(`{"ok":true,"v":1,"ws":true}` + "\n"))
 }
 
 func (s *relayServer) handlePull(w http.ResponseWriter, r *http.Request) {
@@ -609,7 +653,10 @@ func (s *relayServer) handlePull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	waitSec := parseWait(r.URL.Query().Get("wait"), 20, s.cfg.maxPullWaitSec)
-	s.setDeadlines(w, 5*time.Second, time.Duration(waitSec)*time.Second+s.cfg.waitWriteMargin)
+	// Keep read deadline aligned with the full long-poll wait so net/http backgroundRead
+	// does not prematurely cancel r.Context() after 5s.
+	waitDeadline := time.Duration(waitSec)*time.Second + s.cfg.waitWriteMargin
+	s.setDeadlines(w, waitDeadline, waitDeadline)
 	now := s.cfg.now()
 
 	s.mu.Lock()
@@ -787,8 +834,9 @@ func (s *relayServer) handlePush(w http.ResponseWriter, r *http.Request) {
 	releaseUploadSlot()
 	uploadSlotHeld = false
 
-	// Extend write deadline to cover the full ack wait plus overhead.
-	s.setDeadlines(w, 0, time.Duration(waitSec)*time.Second+s.cfg.waitWriteMargin)
+	// Extend both read and write deadlines to cover the full ack wait plus overhead.
+	waitDeadline := time.Duration(waitSec)*time.Second + s.cfg.waitWriteMargin
+	s.setDeadlines(w, waitDeadline, waitDeadline)
 
 	// 4. Re-check receiver online and duplicate state before enqueueing (no blocking I/O under lock).
 	now = s.cfg.now()
@@ -832,7 +880,20 @@ func (s *relayServer) handlePush(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if rm.waiter != nil {
+	if rm.ws != nil {
+		if kind == "probe" {
+			for len(rm.probes) >= maxProbeQueue {
+				evicted := rm.probes[0]
+				rm.probes = rm.probes[1:]
+				evicted.supersede()
+				s.releaseFrameBytesLocked(evicted)
+			}
+			rm.probes = append(rm.probes, frame)
+		} else {
+			rm.imageSlot = frame
+		}
+		rm.ws.signal()
+	} else if rm.waiter != nil {
 		waiter := rm.waiter
 		rm.waiter = nil
 		rm.inFlight[req] = frame
@@ -864,6 +925,9 @@ func (s *relayServer) handlePush(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		if cur, ok := rm.inFlight[req]; ok && cur == frame {
 			delete(rm.inFlight, req)
+			if rm.ws != nil {
+				rm.ws.signal()
+			}
 		}
 		if rm.imageSlot == frame {
 			rm.imageSlot = nil
@@ -884,6 +948,14 @@ func (s *relayServer) handlePush(w http.ResponseWriter, r *http.Request) {
 
 	select {
 	case ack := <-frame.ackCh:
+		if ack.errStatus != 0 {
+			msg := ack.errMsg
+			if msg == "" {
+				msg = http.StatusText(ack.errStatus)
+			}
+			http.Error(w, msg, ack.errStatus)
+			return
+		}
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Length", strconv.Itoa(len(ack.data)))
@@ -896,6 +968,33 @@ func (s *relayServer) handlePush(w http.ResponseWriter, r *http.Request) {
 	case <-r.Context().Done():
 		frame.supersede()
 	}
+}
+
+func (s *relayServer) deliverAck(room, req string, data []byte) (roomFound bool, reqFound bool) {
+	s.mu.Lock()
+	rm, ok := s.rooms[room]
+	if !ok {
+		s.mu.Unlock()
+		return false, false
+	}
+	f, ok := rm.inFlight[req]
+	if ok {
+		delete(rm.inFlight, req)
+		s.releaseFrameBytesLocked(f)
+		rm.lastActivity = s.cfg.now()
+		if rm.ws != nil {
+			rm.ws.signal()
+		}
+	}
+	s.mu.Unlock()
+	if !ok {
+		return true, false
+	}
+	select {
+	case f.ackCh <- ackResult{data: data}:
+	default:
+	}
+	return true, true
 }
 
 func (s *relayServer) handleAck(w http.ResponseWriter, r *http.Request) {
@@ -924,27 +1023,14 @@ func (s *relayServer) handleAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mu.Lock()
-	rm, ok := s.rooms[room]
-	if !ok {
-		s.mu.Unlock()
+	roomFound, reqFound := s.deliverAck(room, req, data)
+	if !roomFound {
 		http.Error(w, "Unknown request", http.StatusGone)
 		return
 	}
-	f, ok := rm.inFlight[req]
-	if ok {
-		delete(rm.inFlight, req)
-		s.releaseFrameBytesLocked(f)
-		rm.lastActivity = s.cfg.now()
-	}
-	s.mu.Unlock()
-	if !ok {
+	if !reqFound {
 		http.Error(w, "Request expired", http.StatusGone)
 		return
-	}
-	select {
-	case f.ackCh <- ackResult{data: data}:
-	default:
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1081,6 +1167,7 @@ func main() {
 	maxGlobalBytes := flag.Int64("max-global-bytes", defaultMaxGlobalBytes, "max global in-memory payload budget in bytes")
 	maxRooms := flag.Int("max-rooms", defaultMaxRooms, "max concurrent rooms")
 	maxActiveImages := flag.Int("max-active-uploads", defaultMaxActiveImages, "max concurrent image uploads")
+	maxWSConns := flag.Int("max-ws-conns", defaultMaxWSConns, "max concurrent WebSocket receiver connections")
 	certPath := flag.String("cert", "", "TLS certificate PEM path")
 	keyPath := flag.String("key", "", "TLS private key PEM path")
 	selfSigned := flag.Bool("self-signed", false, "generate an ephemeral self-signed TLS cert and print its SHA-256 pin")
@@ -1108,6 +1195,7 @@ func main() {
 		maxGlobalBytes:       *maxGlobalBytes,
 		maxRooms:             *maxRooms,
 		maxActiveImages:      *maxActiveImages,
+		maxWSConns:           *maxWSConns,
 	})
 	httpSrv := &http.Server{
 		Addr:              *listen,
@@ -1124,6 +1212,7 @@ func main() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		srv.closeAllWS(shutdownCtx)
 		_ = httpSrv.Shutdown(shutdownCtx)
 	}()
 

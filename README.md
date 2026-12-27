@@ -19,7 +19,8 @@
 ## 核心特性与安全架构
 
 - **全链路加密与证书固定**：Mac 与 Android 在 `LAN` 和 `TS-TLS` 统一使用固定叶证书 SHA-256 指纹的 HTTPS（端口 `18766`），已彻底停用旧明文端口 `18765`，缺指纹拒绝静默降级。公网中继仅允许 HTTPS（HTTP 仅限 `127.0.0.1` / `::1` 回环测试），两端所有客户端均禁止 HTTP 重定向。
-- **Mac 严格 ATS + 自签中继直连固定**：`mac/Info.plist` 不包含 `NSAllowsArbitraryLoads`；配置 64 位 SHA-256 指纹的自签公网 IP 中继通过 `Network.framework`（`PinnedHTTPClient`）执行 TLS 1.2/1.3 证书有效期与常数时间指纹校验；标准 CA 证书中继走 `URLSession`。
+- **中继 WebSocket 混合传输（0.7.0）**：Android → VPS 保持按需 HTTPS `POST /v1/push`；Mac → VPS 主动维持每节点双向 WSS 长连接（`/v1/ws`，`SRW1` 二进制帧，同连接收发 `SR1` 密文与加密 ACK，含双向 RFC 6455 心跳、指数退避抖动与 `NWPathMonitor` 网络切换快探测）。旧版 `0.6.0` 中继不支持 WSS 时自动回退 HTTPS 长轮询（`404`/`405`/`501`/`426`），凭据/证书/重定向错误绝不回退或降级至明文。
+- **Mac 严格 ATS + 自签中继直连固定**：`mac/Info.plist` 不包含 `NSAllowsArbitraryLoads`；配置 64 位 SHA-256 指纹的自签公网 IP 中继通过 `Network.framework`（`NWProtocolTLS` + `NWProtocolWebSocket` / `PinnedHTTPClient`）执行 TLS 1.2/1.3 证书有效期与常数时间指纹校验；标准 CA 证书中继走 `URLSession` / `URLSessionWebSocketTask`。
 - **一次性配对与匿名发现**：Mac 仅生成有效期 2 分钟、使用一次即作废的 v2 配对码（已移除长期密钥二维码入口），连续 5 次失败触发 60 秒锁定（`429`）并撤销当前配对码。Bonjour 默认广播匿名别名 `SnapRelay-<UUID前缀>`，不公开真实电脑名，支持在设置中自定义。
 - **统一去重与状态机**：`LAN`、`TS-TLS`、中继与蓝牙共用 Mac 端 `DeliveryCoordinator`（分离预留与已提交高水位，写入剪贴板成功后才提交并原子持久化 `~/.snaprelay/delivery_state.json`，解码或写入失败不阻断重试与较早有效截图）。
 - **本地加密存储**：Android 长期凭据采用 Android Keystore（AES-256-GCM，`CredentialVault`）本地加密存储，升级迁移先回读解密校验一致再清理旧明文；Mac TLS 私钥与 App 代码签名身份严格分离。
@@ -85,19 +86,23 @@ go vet ./...
 所有测试均在隔离临时目录运行，不读取真实 `~/.snaprelay`、不覆盖系统剪贴板、不连接真实设备或线上节点：
 
 ```sh
-# 1. Go 中继竞态与静态检查
-(cd relay && go test -race -count=1 ./... && go vet ./...)
+# 1. Go 中继模块校验、竞态与静态检查
+(cd relay && go mod verify && go test -race -count=1 ./... && go vet ./...)
 
-# 2. Mac 协议、去重、配对限流、固定证书中继与重定向拒绝测试
+# 2. Mac 协议、去重、配对限流、固定证书中继、WSS 混合传输与安全拒绝测试
 python3 mac/tests/security_suite.py
 python3 mac/tests/pairing.py
 python3 mac/tests/relay_e2e.py
+python3 mac/tests/ws_e2e.py
 
 # 3. 校验 Gradle Wrapper 官方 SHA-256
 bash scripts/verify-gradle-wrapper.sh
 
 # 4. 白名单导出、敏感信息扫描与 Markdown 链接检查
 python3 scripts/export-public.py --out dist/public-tree --manifest dist/export-manifest.json
+
+# 5. 可选：本地可复现 0.6.0 HTTPS vs 0.7.0 WSS 性能与空闲流量对照实验（约 6 分钟）
+python3 tests/bench_ws_hybrid.py --first-trials 10 --cont-count 30 --idle-seconds 65 --recover-trials 5
 ```
 
 > 说明：根目录 `tests/bench.py`、`tests/desktop.py` 与 `tests/probe/*` 属于开发联调工具，运行前请先阅读脚本注释。
@@ -109,7 +114,7 @@ python3 scripts/export-public.py --out dist/public-tree --manifest dist/export-m
 - [benchmark.csv](benchmark.csv)：热点基准（12 条样本，TLS/TCP/发送/等待/解码/写入耗时与吞吐）。
 - [latency.csv](latency.csv)：连续 5 次系统截图端到端延迟相对偏移记录。
 - [results/early-run.csv](results/early-run.csv)：早期连续 5 次试验相对偏移记录。
-- [results/0.4.0/README.md](results/0.4.0/README.md)、[results/0.5.0/README.md](results/0.5.0/README.md)、[results/mac-app.md](results/mac-app.md)：历史阶段验收摘要。
+- [results/0.4.0/README.md](results/0.4.0/README.md)、[results/0.5.0/README.md](results/0.5.0/README.md)、[results/0.7.0/README.md](results/0.7.0/README.md)、[results/mac-app.md](results/mac-app.md)：历史阶段验收与 0.7.0 WebSocket 混合传输本地实测摘要。
 
 ## 图标资源
 

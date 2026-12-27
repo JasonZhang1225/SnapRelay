@@ -226,6 +226,8 @@ final class Receiver: ObservableObject {
   private var listeners = [String: NWListener]()
   private var timer: Timer?
   private let path = NWPathMonitor()
+  private var lastPathFingerprint = ""
+  private var networkNotifyWork: DispatchWorkItem?
   private var wake: NSObjectProtocol?
   private var makingCertificate = false
   private let historyFile = folder.appendingPathComponent("history.json")
@@ -252,7 +254,25 @@ final class Receiver: ObservableObject {
     Pairing.shared.onAliasChanged = { [weak self] in
       self?.advertisement.republish()
     }
-    path.pathUpdateHandler = { [weak self] _ in self?.refresh() }
+    path.pathUpdateHandler = { [weak self] nwPath in
+      guard let self else { return }
+      self.refresh()
+      #if !LOCAL_TEST
+        let ifaces = nwPath.availableInterfaces.map { "\($0.name):\($0.type)" }.sorted().joined(separator: ",")
+        let fp = "\(nwPath.status)-\(ifaces)"
+        guard fp != self.lastPathFingerprint else { return }
+        let isInitial = self.lastPathFingerprint.isEmpty
+        self.lastPathFingerprint = fp
+        guard !isInitial else { return }
+        self.networkNotifyWork?.cancel()
+        let satisfied = nwPath.status == .satisfied
+        let work = DispatchWorkItem {
+          RelayStore.shared.notifyNetworkChanged(satisfied: satisfied)
+        }
+        self.networkNotifyWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+      #endif
+    }
     path.start(queue: .main)
     wake = NSWorkspace.shared.notificationCenter.addObserver(
       forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
@@ -279,6 +299,7 @@ final class Receiver: ObservableObject {
   private var settling = false
   func shutdown() {
     stopping = true
+    networkNotifyWork?.cancel()
     path.cancel()
     timer?.invalidate()
     if let wake { NSWorkspace.shared.notificationCenter.removeObserver(wake) }

@@ -25,8 +25,11 @@
 
 ## 依赖锁定与校验元数据
 
-- `relay/` 仅使用 Go 标准库（无外部模块依赖，`go.mod` 无 `require`）。
-- `mac/` 仅使用 Swift 标准库与 Apple 系统框架（无第三方 Swift Package）。
+- `relay/` 使用 Go 标准库（`go 1.25`）与 1 个零传递依赖模块 `github.com/coder/websocket v1.8.15`（ISC 许可），严格锁定于 `relay/go.mod` 与 `relay/go.sum`：
+  - `github.com/coder/websocket v1.8.15`: `h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNUA=`
+  - `github.com/coder/websocket v1.8.15/go.mod`: `h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=`
+  - CI 与本地构建均执行 `go mod verify` 复核模块哈希。
+- `mac/` 仅使用 Swift 标准库与 Apple 系统框架（包含系统原生 `URLSessionWebSocketTask` 与 `Network.framework` `NWProtocolWebSocket`），无第三方 Swift Package。
 - `android/` 依赖清单见 `THIRD_PARTY_NOTICES.md`，并已启用完整供应链防篡改保护：
   - **仓库来源隔离**：`android/settings.gradle` 启用 `RepositoriesMode.FAIL_ON_PROJECT_REPOS`，并通过 `content { includeGroupByRegex ... }` 将 `androidx.*`、`com.android.*`、`com.google.android.*` 与 `com.google.testing.platform` 严格限定至 Google Maven（`dl.google.com`），其余组件来自 Maven Central（`repo1.maven.org`）或 Gradle Plugin Portal。
   - **严格依赖锁定**：`android/app/build.gradle` 启用 `dependencyLocking { lockAllConfigurations(); lockMode = LockMode.STRICT }`，全部配置版本锁定于 `android/app/gradle.lockfile`。

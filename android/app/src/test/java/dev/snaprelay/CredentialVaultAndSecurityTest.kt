@@ -137,4 +137,32 @@ class CredentialVaultAndSecurityTest {
         assertTrue(runCatching { RelayEndpoint(name = "BadTrav", url = "https://relay.example.invalid/../etc").checked() }.isFailure)
         assertTrue(runCatching { RelayEndpoint(name = "BadPinHttp", url = "http://127.0.0.1:18770", pin = "ab".repeat(32)).checked() }.isFailure)
     }
+
+    @Test
+    fun secureEnvelopeRoomMatchesCrossLanguageVectorAndMultiRelayCandidatesPreserveOrder() {
+        // Must stay byte-for-byte identical with mac/RelayClient.swift and relay/ws.go room derivation.
+        val token = "ab".repeat(32)
+        assertEquals("a06f8060d962812fd4a874577d365d95", SecureEnvelope.room(token))
+        assertEquals(32, SecureEnvelope.room("custom-passphrase-secret").length)
+
+        val dev = MacDevice(
+            id = "11111111-1111-4111-8111-111111111111",
+            name = "Mac",
+            ip = "100.64.0.10",
+            port = "18766",
+            lan = "192.168.1.10",
+            lanPort = "18766",
+            pin = "ab".repeat(32),
+            token = token,
+            relays = listOf(
+                RelayEndpoint(id = "r2", name = "NodeB", url = "https://b.example.invalid", priority = 2, enabled = true),
+                RelayEndpoint(id = "r0", name = "Disabled", url = "https://off.example.invalid", priority = 0, enabled = false),
+                RelayEndpoint(id = "r1", name = "NodeA", url = "https://a.example.invalid", priority = 1, enabled = true),
+            )
+        ).checked()
+
+        val candidates = PathRouter.candidates(dev)
+        val keys = candidates.map { it.key }
+        assertEquals(listOf("lan", "ts", "relay:r1", "relay:r2"), keys)
+    }
 }

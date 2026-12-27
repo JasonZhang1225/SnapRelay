@@ -161,9 +161,10 @@ struct RelayPanel: View {
       endpoint("TS-TLS", "Tailscale · HTTPS", "network", "18766")
       ForEach(relayStore.relays.filter(\.enabled)) { relay in
         let state = relayStore.statuses[relay.id] ?? "连接中"
+        let connected = isRelayConnectedState(state)
         HStack(spacing: 9) {
           Image(systemName: "cloud")
-            .foregroundStyle(state == "长轮询中" ? Color.accentColor : .secondary)
+            .foregroundStyle(connected ? Color.accentColor : .secondary)
             .frame(width: 20)
           VStack(alignment: .leading, spacing: 2) {
             Text("中继 · \(relay.name)").fontWeight(.medium)
@@ -172,7 +173,7 @@ struct RelayPanel: View {
               .lineLimit(1).truncationMode(.middle)
           }
           Spacer()
-          Text(state).font(.caption).foregroundStyle(state == "长轮询中" ? Color.secondary : .orange)
+          Text(state).font(.caption).foregroundStyle(connected ? Color.secondary : .orange)
         }
       }
       if bt.enabled {

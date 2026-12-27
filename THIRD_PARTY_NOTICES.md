@@ -27,13 +27,18 @@ SnapRelay 本体采用 **MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC
 
 ## Go 中继服务端
 
-- `relay/` 仅依赖 **Go 标准库**（`go 1.25`），无第三方 `require` 依赖。Go 标准库许可为 **BSD-3-Clause**。
+- `relay/` 使用 **Go 标准库**（`go 1.25`，**BSD-3-Clause**）及 1 个零传递依赖的 WebSocket 库，通过 `relay/go.mod` 与 `relay/go.sum` 严格锁定并可经 `go mod verify` 复核：
+
+| 组件 | 模块与版本 | 许可 | 说明 |
+|---|---|---|---|
+| Coder WebSocket | `github.com/coder/websocket v1.8.15` | ISC | RFC 6455 服务端 WebSocket 实现，零第三方传递依赖，支持 `context` 取消、Ping/Pong 心跳与 Origin 校验 |
+
 - 可选反代示例 `relay/Caddyfile.example` 面向 **Caddy**（Apache-2.0），仅作配置参考，不随仓库打包二进制。
 - `relay/Dockerfile` 基础镜像引用 `golang:1.25-alpine`（构建阶段）与 `gcr.io/distroless/static-debian12:nonroot`（运行阶段），遵循各自镜像与上游发行版许可。
 
 ## macOS 接收端
 
-- `mac/` 仅使用 **Swift 标准库** 及 Apple 系统框架（`AppKit`、`SwiftUI`、`Network`、`CryptoKit`、`Security`、`CoreImage`、`ImageIO`、`IOBluetooth`、`SystemConfiguration`、`dnssd`、`zlib`），无第三方 Swift Package 依赖。
+- `mac/` 仅使用 **Swift 标准库** 及 Apple 系统框架（`AppKit`、`SwiftUI`、`Network`（含 `NWProtocolWebSocket` 与 `NWProtocolTLS`）、`Foundation`（含 `URLSessionWebSocketTask`）、`CryptoKit`、`Security`、`CoreImage`、`ImageIO`、`IOBluetooth`、`SystemConfiguration`、`dnssd`、`zlib`），无第三方 Swift Package 依赖。
 
 ## 供应链校验说明
 
