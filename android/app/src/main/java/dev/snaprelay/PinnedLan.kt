@@ -9,6 +9,27 @@ import javax.net.ssl.*
  * Both checks are local to this connection. Never change global TLS defaults.
  */
 internal class PinnedLan(rawHost: String, rawPin: String) : X509TrustManager {
+    companion object {
+        // HttpsURLConnection only pools TLS connections with the same factory and verifier.
+        // Share these between periodic probes and actual transfers (direct and pinned relays), never bearer tokens.
+        private val sessions = object : LinkedHashMap<Triple<String, Int, String>, PinnedLan>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Triple<String, Int, String>, PinnedLan>) =
+                size > 16
+        }
+
+        @Synchronized
+        fun configureShared(conn: HttpsURLConnection, pin: String) {
+            val host = conn.url.host.trim().removePrefix("[").removeSuffix("]").lowercase()
+            val port = conn.url.port.takeIf { it != -1 } ?: conn.url.defaultPort
+            val cleanPin = pin.filterNot { it.isWhitespace() || it == ':' }.lowercase()
+            if (!cleanPin.matches(Regex("[0-9a-f]{64}"))) throw java.io.IOException("缺少有效的证书指纹")
+            val key = Triple(host, port, cleanPin)
+            val session = sessions[key]?.takeIf { it.matches(host, cleanPin) }
+                ?: PinnedLan(host, cleanPin).also { sessions[key] = it }
+            session.configure(conn)
+        }
+    }
+
     private val host = rawHost.trim().removePrefix("[").removeSuffix("]").lowercase()
     private val pin = rawPin.filterNot { it.isWhitespace() || it == ':' }.lowercase()
     private val expected: ByteArray

@@ -56,6 +56,9 @@ class RelayTile : TileService() {
 class RelayApp : android.app.Application() {
     override fun onCreate() {
         super.onCreate()
+        if (System.getProperty("http.maxConnections") == null) {
+            System.setProperty("http.maxConnections", "8")
+        }
         Devices.init(this)
         if (running) prefs.edit().putBoolean("running", false).apply()
     }

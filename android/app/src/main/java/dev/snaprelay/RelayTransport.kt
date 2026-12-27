@@ -22,17 +22,6 @@ import javax.net.ssl.HttpsURLConnection
 object RelayTransport {
     private val deadlines = ScheduledThreadPoolExecutor(2).apply { removeOnCancelPolicy = true }
     private val hedgePool = Executors.newFixedThreadPool(4)
-    private val pinnedCache = mutableMapOf<String, PinnedLan>()
-
-    // Android's connection pool keys HTTPS entries by socket factory and verifier.
-    @Synchronized private fun configurePinned(conn: HttpsURLConnection, pin: String) {
-        val host = conn.url.host
-        if (!pin.matches(Regex("[0-9a-fA-F]{64}"))) throw IOException("缺少有效的证书指纹")
-        val cacheKey = "$host|$pin"
-        val credentials = pinnedCache[cacheKey]?.takeIf { it.matches(host, pin) }
-            ?: PinnedLan(host, pin).also { pinnedCache[cacheKey] = it }
-        credentials.configure(conn)
-    }
 
     data class Identity(val client: String, val seq: Long)
 
@@ -338,7 +327,7 @@ object RelayTransport {
         var drained = false
         var phase = "connect"
         try {
-            configurePinned(conn, pin)
+            PinnedLan.configureShared(conn, pin)
             val estSpeed = maxOf(4_000L, PathRouter.bytesPerSec(metricKey, System.currentTimeMillis(), envKey))
             val connectMs = if (lan) 1200L else minOf(12_000L, 7000L + 1500L * (attempt - 1))
             val budget = if (lan) (1800L + size / 1000L).coerceAtMost(7000L)
@@ -431,7 +420,7 @@ object RelayTransport {
         var phase = "connect"
         try {
             if (relay.pin.isNotEmpty() && conn is HttpsURLConnection) {
-                configurePinned(conn, relay.pin)
+                PinnedLan.configureShared(conn, relay.pin)
             }
             conn.instanceFollowRedirects = false
             conn.useCaches = false

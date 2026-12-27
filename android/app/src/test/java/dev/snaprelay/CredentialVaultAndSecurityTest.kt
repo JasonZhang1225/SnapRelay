@@ -121,6 +121,32 @@ class CredentialVaultAndSecurityTest {
     }
 
     @Test
+    fun pinnedLanConfigureSharedReusesFactoryAndVerifierByHostPortPin() {
+        val pinA = "ab".repeat(32)
+        val pinAFormatted = "AB:".repeat(31) + "AB"
+        val pinB = "cd".repeat(32)
+
+        val c1 = java.net.URL("https://100.64.0.10:18766/health").openConnection() as javax.net.ssl.HttpsURLConnection
+        val c2 = java.net.URL("https://100.64.0.10:18766/upload").openConnection() as javax.net.ssl.HttpsURLConnection
+        val cOtherPort = java.net.URL("https://100.64.0.10:18770/v1/push").openConnection() as javax.net.ssl.HttpsURLConnection
+        val cOtherPin = java.net.URL("https://100.64.0.10:18766/upload").openConnection() as javax.net.ssl.HttpsURLConnection
+        val cIpv6 = java.net.URL("https://[::1]:18770/v1/push").openConnection() as javax.net.ssl.HttpsURLConnection
+
+        PinnedLan.configureShared(c1, pinA)
+        PinnedLan.configureShared(c2, pinAFormatted)
+        PinnedLan.configureShared(cOtherPort, pinA)
+        PinnedLan.configureShared(cOtherPin, pinB)
+        PinnedLan.configureShared(cIpv6, pinA)
+
+        assertTrue(c1.sslSocketFactory === c2.sslSocketFactory)
+        assertTrue(c1.hostnameVerifier === c2.hostnameVerifier)
+        assertFalse(c1.sslSocketFactory === cOtherPort.sslSocketFactory)
+        assertFalse(c1.sslSocketFactory === cOtherPin.sslSocketFactory)
+        assertFalse(c1.sslSocketFactory === cIpv6.sslSocketFactory)
+        assertTrue(runCatching { PinnedLan.configureShared(c1, "invalid") }.isFailure)
+    }
+
+    @Test
     fun relayEndpointEnforcesHttpsForPublicAndAllowsLoopbackHttp() {
         val okHttps = RelayEndpoint(name = "Pub", url = "https://relay.example.invalid/").checked()
         assertEquals("https://relay.example.invalid", okHttps.url)

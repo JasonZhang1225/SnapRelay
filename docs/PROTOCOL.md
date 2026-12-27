@@ -15,7 +15,7 @@
 
 ### 架构与兼容矩阵
 
-- **Android → VPS**：保持按需 HTTPS `POST /v1/push?room=<32-hex>&req=<req-id>&wait=<sec>`（请求头携带 `X-Relay-Auth` 与 `X-Relay-Kind: image|probe`，请求体为 `SR1` 密文，响应体为 Mac 返回的 `SR1` 加密 ACK）。Android 端零破坏性变更，保留现有多路径成本路由与错峰竞速。
+- **Android → VPS / 直连（LAN & TS-TLS）**：保持按需 HTTPS 上传（中继 `POST /v1/push?room=<32-hex>&req=<req-id>&wait=<sec>`，直连 `POST /upload`），并通过共享 `PinnedLan` 会话配置（`PinnedLan.configureShared`）与 HTTP/1.1 `Connection: keep-alive` 在 30 秒后台探测与实际传图之间复用同一条 TLS 长连接（空闲超时：Mac 直连 `60s`、中继 `75s`，均大于 30 秒探测周期）。Android 端无需额外 WebSocket 客户端，保留现有多路径成本路由与错峰竞速。
 - **Mac → VPS**：每个已启用的中继节点由独立 `RelayWorker` 主动建立一条持久双向 WSS 长连接 `GET /v1/ws?room=<32-hex>`（`X-Relay-Auth` 仅通过 HTTP 升级请求头发送，绝不放入 URL 查询参数）。
   - **有证书指纹（`pin` 非空）**：使用 Apple `Network.framework`（`NWProtocolTLS` + `NWProtocolWebSocket`），在 TLS 握手阶段校验叶证书 `NotBefore`/`NotAfter` 有效期与常数时间 SHA-256 指纹，保持 `Info.plist` 严格 ATS。
   - **无证书指纹（`pin` 为空）**：使用 `URLSessionWebSocketTask` + `SystemWSDelegate`，执行系统 CA 证书链与主机名校验并拒绝重定向。

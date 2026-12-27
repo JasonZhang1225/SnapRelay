@@ -482,11 +482,12 @@ object Devices {
 
     private fun benchDirect(d: MacDevice, lan: Boolean, sizeBytes: Int): String {
         val payload = benchPayload(sizeBytes)
-        val host = if (lan) d.lan else d.ip
         val address = if (lan) "https://${d.lan}:${d.lanPort}" else "https://${d.ip}:${d.port}"
         val c = URL("$address/bench").openConnection() as HttpsURLConnection
+        var drained = false
         try {
-            PinnedLan(host, d.pin).configure(c)
+            PinnedLan.configureShared(c, d.pin)
+            c.setRequestProperty("Connection", "keep-alive")
             c.requestMethod = "POST"
             c.doOutput = true
             c.instanceFollowRedirects = false
@@ -506,7 +507,12 @@ object Devices {
             }
             return when (val code = c.responseCode) {
                 200 -> {
-                    c.inputStream.use { it.readBytes() }
+                    val expected = "Bench OK\n".toByteArray()
+                    check(c.contentLength == expected.size) { "接收端响应异常" }
+                    val bytes = ByteArray(expected.size)
+                    c.inputStream.use { DataInputStream(it).readFully(bytes) }
+                    check(bytes.contentEquals(expected)) { "接收端响应异常" }
+                    drained = true
                     c.getHeaderField("X-Snap-Device").orEmpty()
                 }
                 in 300..399 -> error("拒绝重定向 (HTTP $code)")
@@ -515,16 +521,17 @@ object Devices {
                 else -> error("接收端返回 HTTP $code")
             }
         } finally {
-            c.disconnect()
+            if (!drained) c.disconnect()
         }
     }
 
     private fun health(d: MacDevice, lan: Boolean): String {
-        val host = if (lan) d.lan else d.ip
         val address = if (lan) "https://${d.lan}:${d.lanPort}" else "https://${d.ip}:${d.port}"
         val c = URL("$address/health").openConnection() as HttpsURLConnection
+        var drained = false
         try {
-            PinnedLan(host, d.pin).configure(c)
+            PinnedLan.configureShared(c, d.pin)
+            c.setRequestProperty("Connection", "keep-alive")
             c.instanceFollowRedirects = false
             c.useCaches = false
             c.connectTimeout = if (lan) 1200 else 7000
@@ -538,6 +545,7 @@ object Devices {
                     val bytes = ByteArray(expected.size)
                     c.inputStream.use { DataInputStream(it).readFully(bytes) }
                     check(bytes.contentEquals(expected)) { "接收端响应异常" }
+                    drained = true
                     c.getHeaderField("X-Snap-Device").orEmpty()
                 }
                 in 300..399 -> error("拒绝重定向 (HTTP $code)")
@@ -545,7 +553,7 @@ object Devices {
                 else -> error("接收端返回 HTTP $code")
             }
         } finally {
-            c.disconnect()
+            if (!drained) c.disconnect()
         }
     }
 
@@ -566,9 +574,10 @@ object Devices {
             else -> 20
         }
         val c = URL("${relay.url}/v1/push?room=$room&req=$reqId&wait=$waitSec").openConnection() as HttpURLConnection
+        var drained = false
         try {
             if (relay.pin.isNotEmpty() && c is HttpsURLConnection) {
-                PinnedLan(c.url.host, relay.pin).configure(c)
+                PinnedLan.configureShared(c, relay.pin)
             }
             c.requestMethod = "POST"
             c.doOutput = true
@@ -577,6 +586,7 @@ object Devices {
             c.connectTimeout = 6000
             c.readTimeout = (waitSec + 8) * 1000
             c.setRequestProperty("Content-Type", "application/octet-stream")
+            c.setRequestProperty("Connection", "keep-alive")
             // Existing deployed relays accept up to 32 MiB on the image lane with no redeployment.
             c.setRequestProperty("X-Relay-Kind", if (isBench) "image" else "probe")
             if (relay.auth.isNotEmpty()) c.setRequestProperty("X-Relay-Auth", relay.auth)
@@ -591,7 +601,17 @@ object Devices {
             }
             return when (val code = c.responseCode) {
                 200 -> {
-                    val ack = c.inputStream.use { it.readBytes() }
+                    val ack = c.inputStream.use { input ->
+                        val out = ByteArrayOutputStream()
+                        val buf = ByteArray(2048)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            check(out.size() + n <= 65536) { "中继响应过长" }
+                            out.write(buf, 0, n)
+                        }
+                        out.toByteArray()
+                    }
                     val (header, _) = runCatching { SecureEnvelope.open(ack, d.token) }.getOrElse {
                         error("端到端回执校验失败")
                     }
@@ -599,6 +619,7 @@ object Devices {
                     check(header.optInt("status") == 200 && header.optString("message") == expected) {
                         "Mac 返回 ${header.optInt("status")}"
                     }
+                    drained = true
                     header.optString("device")
                 }
                 in 300..399 -> error("拒绝中继重定向 (HTTP $code)")
@@ -608,7 +629,7 @@ object Devices {
                 else -> error("中继返回 HTTP $code")
             }
         } finally {
-            c.disconnect()
+            if (!drained) c.disconnect()
         }
     }
 

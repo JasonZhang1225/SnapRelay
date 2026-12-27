@@ -22,7 +22,7 @@ private val symbols = listOf(I.ic_root, I.ic_network, I.ic_battery, I.ic_palette
         "自启动与电池优化",
         "动态取色与深浅模式",
         "最近 10 次同步",
-        "SnapRelay 0.6.0"
+        "SnapRelay 0.7.0"
     )
     Rows {
         categories.forEachIndexed { i, name ->
@@ -95,7 +95,7 @@ private val symbols = listOf(I.ic_root, I.ic_network, I.ic_battery, I.ic_palette
                 }
                 4 -> History(ui)
                 5 -> Rows {
-                    Item(I.ic_info, "SnapRelay 0.6.0", "LAN / Tailscale 统一使用固定证书 HTTPS，支持多 VPS 端到端加密中继与蓝牙离线兜底。")
+                    Item(I.ic_info, "SnapRelay 0.7.0", "LAN / Tailscale 统一使用固定证书 HTTPS，支持多 VPS 端到端加密中继与蓝牙离线兜底。")
                     Item(I.ic_check, "隐私与存储", "仅记录元数据，不保留截图副本。长期凭据由 Android Keystore 本地加密保护。")
                 }
             }
