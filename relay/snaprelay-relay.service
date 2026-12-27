@@ -1,0 +1,33 @@
+[Unit]
+Description=SnapRelay End-to-End Encrypted Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=snaprelay
+Group=snaprelay
+EnvironmentFile=/etc/snaprelay-relay/relay.env
+ExecStart=/usr/local/bin/snaprelay-relay \
+  -listen ${SNAPRELAY_LISTEN} \
+  -auth-file ${SNAPRELAY_RELAY_AUTH_FILE} \
+  -max-bytes ${SNAPRELAY_MAX_BYTES} \
+  -max-global-bytes ${SNAPRELAY_MAX_GLOBAL_BYTES} \
+  -max-rooms ${SNAPRELAY_MAX_ROOMS} \
+  $SNAPRELAY_EXTRA_ARGS
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

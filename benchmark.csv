@@ -1,0 +1,13 @@
+﻿run,link,new_connection,http,bytes,tls_ms,tcp_ms,request_send_ms,wait_first_byte_ms,total_ms,mac_receive_ms,decode_prepare_ms,pasteboard_ms,goodput_mbps,tailscale,id
+1,TS,1,200,273496,0,0.882,0.209,442.789,444.152,132,292,2,4.926,direct (redacted),sample-01
+2,TS,0,200,273496,0,0.0,0.11,254.657,255.885,40,191,0,8.551,direct (redacted),sample-02
+3,TS,0,200,273496,0,0.0,0.222,229.013,230.056,29,185,0,9.511,direct (redacted),sample-03
+4,TS,0,200,273496,0,0.0,0.97,327.11,328.403,105,195,0,6.662,direct (redacted),sample-04
+5,TS,0,200,273496,0,0.0,1.281,263.287,265.364,46,191,0,8.245,direct (redacted),sample-05
+6,LAN,1,200,273496,19.759,8.669,0.482,280.393,309.616,72,227,1,7.067,direct (redacted),sample-06
+7,LAN,0,200,273496,0,0.0,0.189,240.128,240.756,31,186,1,9.088,direct (redacted),sample-07
+8,LAN,0,200,273496,0,0.0,0.442,228.883,229.847,25,186,0,9.519,direct (redacted),sample-08
+9,LAN,0,200,273496,0,0.0,0.455,224.422,225.476,20,191,0,9.704,direct (redacted),sample-09
+10,LAN,0,200,273496,0,0.0,0.353,256.678,257.425,36,199,0,8.499,direct (redacted),sample-10
+11,TS,1,200,273496,0,3.199,0.152,529.036,532.805,150,275,0,4.107,direct (redacted),sample-11
+12,LAN,1,200,273496,20.911,7.733,0.436,306.681,336.285,91,236,0,6.506,direct (redacted),sample-12

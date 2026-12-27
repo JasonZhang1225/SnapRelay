@@ -1,0 +1,140 @@
+package dev.snaprelay
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.security.KeyStore
+import java.security.SecureRandom
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+
+private class InMemoryVaultStore(
+    initial: MutableMap<String, String> = mutableMapOf(),
+    var failWrites: Boolean = false
+) : VaultStore {
+    val map = initial
+    val bools = mutableMapOf<String, Boolean>()
+    override fun readString(key: String): String? = map[key]
+    override fun writeStringCommit(key: String, value: String): Boolean {
+        if (failWrites) return false
+        map[key] = value
+        return true
+    }
+    override fun removeCommit(keys: Collection<String>): Boolean {
+        keys.forEach { map.remove(it) }
+        return true
+    }
+    override fun writeBoolCommit(key: String, value: Boolean): Boolean {
+        if (failWrites) return false
+        bools[key] = value
+        return true
+    }
+}
+
+private class TestAesGcmCipher(
+    private val key: SecretKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey(),
+    private val corruptReadBack: Boolean = false
+) : VaultCipher {
+    private val rng = SecureRandom()
+    private var readCount = 0
+
+    override fun encrypt(plaintext: ByteArray): ByteArray {
+        val iv = ByteArray(12).also(rng::nextBytes)
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        val ct = c.doFinal(plaintext)
+        return byteArrayOf(0x01) + iv + ct
+    }
+
+    override fun decrypt(blob: ByteArray): ByteArray {
+        readCount++
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, blob, 1, 12))
+        val plain = c.doFinal(blob, 13, blob.size - 13)
+        return if (corruptReadBack && readCount == 1) "corrupted".toByteArray() else plain
+    }
+}
+
+class CredentialVaultAndSecurityTest {
+    @Test
+    fun migratesLegacyPlaintextOnlyAfterVerifiedReadBack() {
+        val legacy = InMemoryVaultStore(mutableMapOf("token" to "fixture-token", "devices" to "[{\"id\":\"1\"}]", "pin" to "ab".repeat(32)))
+        val vaultStore = InMemoryVaultStore()
+        val vault = CredentialVault(vaultStore, legacy, TestAesGcmCipher())
+
+        val payload = "{\"activeId\":\"1\",\"devices\":[{\"id\":\"1\",\"token\":\"fixture-token\"}]}"
+        val result = vault.loadOrMigrate(payload)
+        assertTrue(result is VaultLoadResult.Ok)
+        assertEquals(payload, (result as VaultLoadResult.Ok).payload)
+        assertNull(legacy.map["token"])
+        assertNull(legacy.map["devices"])
+        assertNull(legacy.map["pin"])
+        assertEquals(true, legacy.bools["hasPairedDevice"])
+        assertTrue(!vaultStore.map["devices_enc_v1"].isNullOrBlank())
+
+        // Subsequent load reads straight from encrypted vault without needing legacy keys.
+        val second = vault.loadOrMigrate(null)
+        assertEquals(VaultLoadResult.Ok(payload), second)
+    }
+
+    @Test
+    fun preservesLegacyPlaintextWhenWriteOrVerificationFails() {
+        val legacy = InMemoryVaultStore(mutableMapOf("token" to "fixture-token", "devices" to "raw"))
+        val failingStore = InMemoryVaultStore(failWrites = true)
+        val vault1 = CredentialVault(failingStore, legacy, TestAesGcmCipher())
+        val r1 = vault1.loadOrMigrate("payload-1")
+        assertTrue(r1 is VaultLoadResult.MigrationFailed)
+        assertEquals("fixture-token", legacy.map["token"])
+
+        val verifyFailVault = CredentialVault(InMemoryVaultStore(), legacy, TestAesGcmCipher(corruptReadBack = true))
+        val r2 = verifyFailVault.loadOrMigrate("payload-2")
+        assertTrue(r2 is VaultLoadResult.MigrationFailed)
+        assertEquals("fixture-token", legacy.map["token"])
+    }
+
+    @Test
+    fun reportsKeyInvalidationWithoutCrashing() {
+        val legacy = InMemoryVaultStore()
+        val vaultStore = InMemoryVaultStore()
+        val cipherA = TestAesGcmCipher()
+        val vaultA = CredentialVault(vaultStore, legacy, cipherA)
+        assertTrue(vaultA.savePayload("secret-payload"))
+
+        // Different key simulates invalidated Android Keystore key.
+        val vaultB = CredentialVault(vaultStore, legacy, TestAesGcmCipher())
+        val loaded = vaultB.loadOrMigrate(null)
+        assertTrue(loaded is VaultLoadResult.KeyInvalidated)
+    }
+
+    @Test
+    fun pinnedLanRejectsMissingOrInvalidPinAndHost() {
+        assertTrue(runCatching { PinnedLan("192.168.1.10", "") }.isFailure)
+        assertTrue(runCatching { PinnedLan("192.168.1.10", "not-hex") }.isFailure)
+        assertTrue(runCatching { PinnedLan("", "ab".repeat(32)) }.isFailure)
+        val valid = PinnedLan("[::1]", "AB:".repeat(31) + "AB")
+        assertTrue(valid.matches("::1", "ab".repeat(32)))
+        assertFalse(valid.matches("127.0.0.1", "ab".repeat(32)))
+    }
+
+    @Test
+    fun relayEndpointEnforcesHttpsForPublicAndAllowsLoopbackHttp() {
+        val okHttps = RelayEndpoint(name = "Pub", url = "https://relay.example.invalid/").checked()
+        assertEquals("https://relay.example.invalid", okHttps.url)
+
+        val okLoopV4 = RelayEndpoint(name = "Loop4", url = "http://127.0.0.1:18770").checked()
+        assertEquals("http://127.0.0.1:18770", okLoopV4.url)
+
+        val okLoopV6 = RelayEndpoint(name = "Loop6", url = "http://[::1]:18770").checked()
+        assertEquals("http://[::1]:18770", okLoopV6.url)
+
+        assertTrue(runCatching { RelayEndpoint(name = "BadHttp", url = "http://relay.example.invalid").checked() }.isFailure)
+        assertTrue(runCatching { RelayEndpoint(name = "BadUser", url = "https://user:pass@relay.example.invalid").checked() }.isFailure)
+        assertTrue(runCatching { RelayEndpoint(name = "BadQuery", url = "https://relay.example.invalid?x=1").checked() }.isFailure)
+        assertTrue(runCatching { RelayEndpoint(name = "BadTrav", url = "https://relay.example.invalid/../etc").checked() }.isFailure)
+        assertTrue(runCatching { RelayEndpoint(name = "BadPinHttp", url = "http://127.0.0.1:18770", pin = "ab".repeat(32)).checked() }.isFailure)
+    }
+}

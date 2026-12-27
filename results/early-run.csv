@@ -1,0 +1,6 @@
+trigger_offset_ms,system_request_offset_ms,bytes,root_ready_ms,http_ms,request_to_clipboard_est_ms,request_to_ack_ms,trigger_to_ack_ms,clock_error_bound_ms,request_id
+0,117,479256,1106,476,1603,1589,1706,27,sample-01
+6930,7059,479867,995,301,1325,1302,1431,34,sample-02
+14306,14408,477530,528,223,769,755,857,23,sample-03
+20909,21014,478132,516,291,830,812,917,29,sample-04
+27206,27281,478396,594,325,936,921,996,28,sample-05

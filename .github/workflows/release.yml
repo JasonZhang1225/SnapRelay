@@ -1,0 +1,44 @@
+name: Release Candidate Build (Manual)
+
+# Strictly explicit manual trigger; never auto-publishes on push or pull requests.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version label (e.g. 0.6.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-allowlisted:
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      # actions/checkout v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      # actions/setup-go v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: '1.25'
+          cache: false
+      - name: Verify Gradle wrapper SHA-256
+        run: bash scripts/verify-gradle-wrapper.sh
+      - name: Build sanitized source tarball and Linux relay binaries
+        env:
+          VERSION: ${{ inputs.version }}
+        run: bash scripts/build-release.sh --out "$RUNNER_TEMP/release-out" --version "$VERSION" --skip-apk
+      - name: Verify generated SHA256SUMS.txt
+        run: bash scripts/build-release.sh --verify "$RUNNER_TEMP/release-out"
+      # actions/upload-artifact v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: snaprelay-release-${{ inputs.version }}
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/release-out/SnapRelay-*-source.tar.gz
+            ${{ runner.temp }}/release-out/snaprelay-relay-*-linux-*
+            ${{ runner.temp }}/release-out/source-export-manifest.json
+            ${{ runner.temp }}/release-out/SHA256SUMS.txt

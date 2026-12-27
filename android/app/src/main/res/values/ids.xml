@@ -1,0 +1,8 @@
+<resources>
+    <item type="id" name="ip" />
+    <item type="id" name="port" />
+    <item type="id" name="token" />
+    <item type="id" name="lan" />
+    <item type="id" name="pin" />
+    <item type="id" name="compress" />
+</resources>
