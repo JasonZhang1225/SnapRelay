@@ -1,37 +1,35 @@
-# SnapRelay 0.6.0 Release Notes
+# SnapRelay 0.7.0 Release Notes
 
-SnapRelay **0.6.0** 是首个面向公开仓库发布的正式版本，完成了全链路安全加固、协议与去重状态机统一、独立发布签名、Gradle 全量依赖校验与锁定，以及 macOS 经典蓝牙 RFCOMM 跨重启稳定性修复。
+SnapRelay **0.7.0** 推出**中继 WebSocket 混合传输**与**Android 全路径共享 TLS 连接池**：Mac ↔ 中继升级为真正的 WSS 双向长连接，Android → Mac（局域网 / Tailscale）与 Android → 中继全部复用 HTTP/1.1 Keep-Alive TLS 持久连接，在保留 `SR1` 端到端加密、证书固定与 `0.6.0` 双向滚动兼容的前提下，显著降低传输延迟与空闲流量。
 
 ## 核心更新
 
-### 1. 安全与传输协议加固
-- **全链路固定证书 HTTPS**：`LAN` 与 `TS-TLS` 统一至端口 `18766` 并固定叶证书 SHA-256 指纹，彻底停用旧明文 `18765` 端口；缺指纹拒绝静默降级。
-- **禁止 HTTP 重定向与公网明文**：Android Release 关闭 `usesCleartextTraffic` 且无明文例外；公网中继仅允许 HTTPS（HTTP 仅限 `127.0.0.1` / `::1` 回环测试）；两端所有 HTTP/HTTPS 客户端均拒绝 `300..399` 重定向。
-- **Mac 严格 ATS + `PinnedHTTPClient`**：移除 `mac/Info.plist` 全局 `NSAllowsArbitraryLoads`，为配置 64 位 SHA-256 指纹的自签公网 IP 中继新增基于 `Network.framework`（`NWConnection` + `NWProtocolTLS`）的固定证书 HTTP/1.1 客户端，解决 macOS ATS 拦截长有效期自签 IP 证书（`-1200 / -9802`）的问题。
-- **一次性配对与匿名 Bonjour**：Mac 仅生成 256-bit 随机一次性配对码（120 秒有效，用后即废），连续 5 次错误触发 60 秒锁定（`429`）并撤销当前配对码，移除长期密钥二维码入口；Bonjour 默认广播匿名别名 `SnapRelay-XXXX`，支持自定义。
-- **Android Keystore 本地加密**：新增 `CredentialVault`（Android Keystore AES-256-GCM）加密保存长期设备与中继凭证，迁移时先写入并回读解密校验完全一致后再清理旧明文。
-- **统一去重与已提交高水位（`DeliveryCoordinator`）**：`LAN`、`TS-TLS`、VPS 中继与蓝牙共享同一去重状态机，分离预留与提交阶段，解码/剪贴板失败不推进高水位，支持并发竞速请求合并、时钟偏差校验与原子持久化（`delivery_state.json`, `0600`）。
+### 1. Mac ↔ 中继：WSS 双向长连接混合传输（`relay/` + `mac/`）
+- **持久双向 WSS（`GET /v1/ws`）**：每个已启用中继节点由独立 `RelayWorker` 建立并维持一条双向 WebSocket 长连接，使用紧凑的 `SRW1` 二进制帧在同一条连接上收发 `SR1` 密文与加密回执（禁用 `permessage-deflate` 以避免对 AES-GCM 密文浪费 CPU）。
+- **固定证书与严格 ATS 保持不变**：配置 64 位 SHA-256 指纹的自签公网 IP 中继继续走 `Network.framework`（`NWProtocolTLS` + `NWProtocolWebSocket`）并校验叶证书有效期与常数时间指纹；标准 CA 证书中继走 `URLSessionWebSocketTask` 并拒绝重定向。
+- **双向心跳与网络切换快恢复**：服务端 25s Ping / 10s Pong、Mac 端 30s Ping / 10s Pong；指数退避（0.5s → 15s）加 ±25% 抖动；`NWPathMonitor` 监听接口变化（250 ms 去抖）自动唤醒退避并触发 3 秒快速 Ping 探测；WSS 在写入剪贴板期间瞬断时自动通过同 HTTPS 配置补发 `POST /v1/ack`。
+- **修复 `0.6.0` 长轮询 5 秒提前断连**：修复 `relay/main.go` `handlePull` 读超时未对齐 `wait` 参数导致长轮询约每 5 秒提前断开的问题。
+- **跨版本双向滚动兼容**：
+  - `0.7.0` Mac 连旧版 `0.6.0` 中继遇 `404`/`405`/`501`/`426` 时自动回退 HTTPS 长轮询，并每 5 分钟重新探测升级；
+  - 凭据/鉴权错误（`401`/`403`）、证书/TLS 失败及重定向拒绝（`300..399`）**绝不**触发回退或降级至明文；
+  - `0.7.0` 中继继续完整兼容 `0.6.0` Mac 长轮询客户端。
 
-### 2. 中继服务端（`relay/`）默认安全与资源限制
-- 未配置认证密钥时默认拒绝启动（推荐 `-auth-file`，严格校验权限并拒绝软链接）；保留显式 `-allow-unauthenticated-loopback` 仅限字面回环地址。
-- 全链路超时协调、有界并发与 96 MiB 全局缓冲预算，不信任任意转发头的有界限流，修复多 SAN 证书生成与去重。
+### 2. Android 全路径共享 TLS 连接池（`android/`）
+- **共享 `PinnedLan` 会话配置（`PinnedLan.configureShared`）**：按 `(host, port, pin)` 复用固定证书的 `SSLSocketFactory` 与 `HostnameVerifier`，让 `RelayService` 每 30 秒一次的后台健康探测、`Devices` 测速与 `RelayTransport` 实际传图共享同一 Android `HttpsURLConnection` 连接池。
+- **全路径 HTTP/1.1 Keep-Alive 复用**：覆盖局域网（`LAN`）、Tailscale（`TS-TLS`）与已启用公网中继（均低于 Mac `60s` 与中继 `75s` 的空闲超时），仅在异常或响应体未完整读取时主动断开；启动时默认将 `http.maxConnections` 提升至 `8` 以容纳多中继与错峰竞速并发连接。
+- **零协议破坏性变更**：Android 端无需维护额外 WebSocket 客户端，省去 RFC 6455 客户端逐字节掩码开销（实测 300 KB / 1 MiB 载荷下复用 Keep-Alive HTTPS 比直连 WSS 更快），并完整保留现有环境隔离成本路由与错峰竞速。
 
-### 3. 修复 macOS 经典蓝牙 RFCOMM 偶发 `status 916` 故障
-- 根因定位：
-  1. macOS `bluetoothd` 在已断开的 RFCOMM 连接上按远端设备残留一条 `Incoming Connection`（`linkhandle=0`），若 Mac 应用重启后立即在同一通道号重新注册通知，会命中 `OI_RFCOMM_Accept(0) -> status 916` 并中止通道监听注册，导致后续连接全部触发 `STATUS 121`；
-  2. 冷启动时 `IOBluetooth` CoreBluetooth Classic Shim 尚未进入 `poweredOn` 即调用注册偶发 `API MISUSE` 静默丢弃注册消息；
-  3. 主线程同步触发蓝牙初始化会在首次 TCC 弹窗期间阻塞 LAN / TS-TLS 监听。
-- 修复方案：
-  - Mac 端后台探测控制器状态、监听蓝牙开关通知、在 Mac 应用重启或重开监听时按 `CH 23–29` 通道池自动轮换发布（Android 端始终按 `SERVICE_UUID` 通过 SDP 动态发现活动通道），规避旧通道残留；
-  - Android 端 `BluetoothTransport` 在发送数据前遇瞬态 L2CAP 拆除竞态时执行一次有界短重试。
-- 实机复测：连续 8 轮无间断重启 Mac 应用（`SnapRelay.app` 进程重启，非重启 macOS 系统）+ 物理 Android 平板 300 KB 端到端加密蓝牙实传（完整覆盖 CH 23–29 回绕）**8/8 全部通过**，零 `status 916`、零 `STATUS 121`、零 `API MISUSE`。
+## 实测性能摘要（脱敏）
 
-### 4. 发布签名与供应链校验
-- **Android 专属正式签名**：独立 RSA-4096 PKCS12 正式签名密钥（仓库外注入，缺配置/误指 Debug 密钥/指纹不符直接失败），`versionCode = 6`，`versionName = 0.6.0`。
-  - 正式签名证书 SHA-256：`a568109d5e29c2d87bda28e6c91f9a4467509710aff224de7288a1ff49ca7fcc`
-- **Mac 专属长期自签安装包（方案 D）**：使用独立 10 年项目代码签名证书 `SnapRelay-Project-Code-Signing`（SHA-1 `D9E3191759B8280F7E36C7B18667638372745DA5`），实测同证书跨版本升级可保留本机蓝牙隐私授权。
-  - 注：自签证书不等同于 Apple Developer ID 公证，在新 Mac 上首次打开需核验校验和后在系统设置确认放行，也可执行 `./mac/install.sh` 从源码构建。
-- **Gradle 依赖锁与全量校验**：启用 `RepositoriesMode.FAIL_ON_PROJECT_REPOS` 与仓库内容白名单、`LockMode.STRICT`（`android/app/gradle.lockfile`）及 525 个组件 / 872 个产物的 SHA-256 校验元数据（`android/gradle/verification-metadata.xml`，含 Linux / macOS / Windows `aapt2`）。
+### 本地模拟公网（60 ms RTT，Mac ↔ Relay，详见 [results/0.7.0/README.md](results/0.7.0/README.md)）
+- 首张传图 P50：`192.2 ms` → **`79.8 ms`**（`-58.5%`）；连续 30 张 P50：`193.8 ms` → **`79.9 ms`**（`-58.8%`）。
+- 连续 30 张新建 TLS 连接：`60` → **`0`**；Mac 进程 CPU 耗时 `-64.5%`。
+- 65 秒空闲总流量：`53,724 B` → **`300 B`**（`-99.4%`）；空闲新建 TLS 连接：`12` → **`0`**。
+
+### 实机端到端对照（300 KB 合成加密载荷，无剪贴板污染）
+- **Tailscale 点对点直连**（冷连接 vs 共享连接池复用，10 组交替）：中位数 `160.3 ms` → **`29.6 ms`**（`-81.6%`），空闲 30 秒后零握手命中（`37.1 ms`）。
+- **公网三节点 VPS 中继**（18 组交替）：
+  - `0.6.0` 长轮询基线中位数 `3.23 s` → `0.7.0` Mac WSS（Android 冷连接）`2.39 s`（`-26%`）→ `0.7.0` 双端复用连接池 **`1.38 s`**（较冷连接再降 **`-44.5%`**，17/18 组更快；3 节点 30 秒空闲后均零握手命中）。
 
 ## 许可协议
 
@@ -39,13 +37,13 @@ SnapRelay 本体采用 **MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC
 
 ## 发行产物
 
-- `SnapRelay-0.6.0-android-release.apk` — Android 正式签名安装包（`versionCode 6`）
-- `SnapRelay-0.6.0-macos-arm64.dmg` — macOS Apple Silicon 安装包（方案 D 自签）
-- `snaprelay-relay-0.6.0-linux-amd64` / `snaprelay-relay-0.6.0-linux-arm64` — Linux 静态编译中继服务
-- `SnapRelay-0.6.0-source.tar.gz` — 经白名单审核与脱敏的源码归档
+- `SnapRelay-0.7.0-android-release.apk` — Android 正式签名安装包（`versionCode 7`，同 `0.6.0` 发行证书 `a568109d5e29c2d87bda28e6c91f9a4467509710aff224de7288a1ff49ca7fcc`）
+- `SnapRelay-0.7.0-macos-arm64.dmg` — macOS Apple Silicon 安装包（同 `0.6.0` 方案 D 十年自签证书 `D9E3191759B8280F7E36C7B18667638372745DA5`）
+- `snaprelay-relay-0.7.0-linux-amd64` / `snaprelay-relay-0.7.0-linux-arm64` — Linux 静态编译中继服务
+- `SnapRelay-0.7.0-source.tar.gz` — 经白名单审核与脱敏的源码归档
 - `source-export-manifest.json` & `SHA256SUMS.txt` — 白名单清单与全产物 SHA-256 校验文件
 
-## 升级与迁移提醒
+## 从 0.6.0 升级说明
 
-- 从早期 `0.5.0` Debug 签名 Android 开发版升级至 `0.6.0` 正式签名版属于换签安装，无法直接覆盖，请先备份或准备重新扫码配对后再卸载旧版（见 [docs/ANDROID_SIGNING_MIGRATION.md](docs/ANDROID_SIGNING_MIGRATION.md)）。
-- 升级后 Mac 端仅监听 `18766`（`LAN` 与 `TS-TLS`），若旧设备配置仍指向 `18765`，请重新扫码配对或将 Tailscale 端口修改为 `18766`。
+- **可直接原位覆盖升级**：Android 与 Mac 均沿用 `0.6.0` 正式发行签名证书，直接安装即可保留现有配对凭据、统计与 Mac 蓝牙隐私授权，无需卸载重配。
+- **支持滚动升级**：可按任意顺序升级中继、Mac 与 Android；旧版 `0.6.0` 中继会自动兼容回退长轮询，升级至 `0.7.0` 中继后自动切回 WSS。

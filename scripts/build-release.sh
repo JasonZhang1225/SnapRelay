@@ -6,12 +6,12 @@ set -euo pipefail
 # Note: SHA-256 checksums verify integrity against a trusted manifest, NOT publisher identity.
 #
 # Usage:
-#   ./scripts/build-release.sh --out DIR [--version 0.6.0] [--skip-apk] [--include-macos]
+#   ./scripts/build-release.sh --out DIR [--version 0.7.0] [--skip-apk] [--include-macos]
 #   ./scripts/build-release.sh --verify DIR
 
 MODE="build"
 OUT_DIR=""
-VERSION="0.6.0"
+VERSION="0.7.0"
 SKIP_APK=0
 INCLUDE_MACOS=0
 
