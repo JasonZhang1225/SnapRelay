@@ -71,8 +71,10 @@ jobs:
   mac-swift:
     runs-on: macos-latest
     steps:
-      # actions/checkout v4
+      # actions/checkout v4 (full history/tags needed by mac/tests/ws_e2e.py to test v0.6.0 compatibility)
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
       # actions/setup-go v5 (used by mac/tests/relay_e2e.py to build local Go relay)
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:

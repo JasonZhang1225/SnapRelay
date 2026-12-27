@@ -250,7 +250,12 @@ func (s *relayServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, msg, status)
 		return
 	}
-	defer s.releaseWSSlot(ip)
+	wsSlotHeld := true
+	defer func() {
+		if wsSlotHeld {
+			s.releaseWSSlot(ip)
+		}
+	}()
 
 	// 4. Clear http.Server deadlines before hijacking for long-lived WebSocket connection.
 	rc := http.NewResponseController(w)
@@ -407,6 +412,8 @@ func (s *relayServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	client.closeNow()
+	s.releaseWSSlot(ip)
+	wsSlotHeld = false
 	s.wsWG.Done()
 }
 
